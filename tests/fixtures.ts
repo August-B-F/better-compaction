@@ -1,7 +1,7 @@
 // Test helpers: a synthetic transcript and a small in-memory world standing in for the engine.
 
-import type { On, SessionMessage, SessionUsage, SessionInfo, FsStat, FsEntry } from 'claude-code'
-import { mock, type MockClock } from 'claude-code/testing'
+import type { On, SessionCompactResult, SessionMessage, SessionUsage, SessionInfo, FsStat, FsEntry } from 'claude-code'
+import { mock, type Engine, type MockClock } from 'claude-code/testing'
 
 export const TPATH = '/t/session.jsonl'
 export const DATA = '/data'
@@ -215,4 +215,26 @@ export function coreLike(keep: number): (e: { messages: readonly SessionMessage[
     ],
     tokensBefore: 123456,
   })
+}
+
+/**
+ * A compaction as the model reads it afterwards: the first message is stored the way a session stores
+ * core's summary row (session.append, door compaction), so the plugin's swap shows in its text. A
+ * swapped row comes back as a message without a handle, as the model reads it.
+ */
+export async function compactSeen($: Engine, args: Parameters<Engine['session']['compact']>[0]): Promise<SessionCompactResult> {
+  const r = await $.session.compact(args)
+  const first = r.messages?.[0]
+  if (r.skip !== undefined || first === undefined || first.handle === undefined) return r
+  const got = await $.session.append({
+    message: { type: 'user', role: 'user', content: [{ type: 'text', text: first.text }] },
+    door: 'compaction',
+    origin: { kind: 'engine' },
+    uuid: `row-${first.handle}`,
+    ...(args?.agentId !== undefined ? { agentId: args.agentId } : {}),
+  })
+  if (got.deny !== undefined) throw new Error(got.deny)
+  const text = got.message.content.map(b => (b.type === 'text' ? b.text : '')).join('')
+  if (text === first.text) return r
+  return { ...r, messages: [{ role: 'user', text, toolUses: [] }, ...r.messages.slice(1)] }
 }

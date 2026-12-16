@@ -43,7 +43,11 @@ export type Sess = {
   nb: { lastAt: number; lastTokens: number }
   /** Skip mode: the history built before Claude Code ran over the tail, for the .catch handler. */
   pendingSkip: PendingSkip | undefined
+  /** The rebuilt history waiting to go into Claude Code's summary row as it is stored (see summaryRow). */
+  swap: Swap | undefined
 }
+
+export type Swap = { from: string; to: string; at: number }
 
 export type PendingSkip = { text: string; tail: SessionMessage[]; tokensBefore: number | undefined; info: Record<string, unknown>; t0: number }
 
@@ -64,6 +68,7 @@ export function newSess(cfg: Config): Sess {
     idle: { isRunning: false },
     nb: { lastAt: 0, lastTokens: 0 },
     pendingSkip: undefined,
+    swap: undefined,
   }
 }
 
@@ -529,7 +534,8 @@ function findCut(s: Sess, kept: readonly SessionMessage[]): Cut | undefined {
 export function frameText(transcriptPath: string, instructions: string | undefined): string {
   const lines = [
     MARKER,
-    'Your context was just compacted: the text below is all you retain of the session so far, together with the messages after this one, which are the newest messages from before the compaction, kept word for word. Carry on as the same agent.',
+    'This session continues from earlier context that was compacted. Below is the earlier part of the session, condensed. The messages after this one are the newest ones from before the compaction, word for word.',
+    'Continue from where it left off. Do not acknowledge this summary, do not recap, and do not open with "picking up" or anything like it. Just take the next step, as if nothing happened.',
     `If you need exact details that were cut (full tool output, file contents, long messages), read the full transcript at: ${transcriptPath}`,
   ]
   if (instructions && instructions.trim()) lines.push(`The compaction was asked to keep in mind: ${instructions.trim()}`)
@@ -543,11 +549,37 @@ async function build($: EngineInterface, e: SessionCompactInput, core: SessionCo
   if (kept.length === 0) throw new Fallback('no-kept-messages')
   const { text, info } = await history($, e, kept, s, deadline)
   const result: SessionCompacted = {
-    messages: [{ role: 'user', text, toolUses: [] }, ...kept],
+    messages: [summaryRow(s, core, text), ...kept],
     tokensBefore: core.tokensBefore,
     usage: core.usage,
   }
   return { result, info }
+}
+
+/**
+ * The message that carries the rebuilt history. Claude Code's own summary message keeps its handle, so
+ * its row stays the one the screen shows as a collapsed "Compacted" line; the session.append hook
+ * (door compaction) swaps the history in as the row is stored, so the model reads ours. With no
+ * handle on core's summary: a message of our own, which shows as a plain user message.
+ */
+function summaryRow(s: Sess, core: SessionCompacted, text: string): SessionMessage {
+  const sum = core.messages[0]
+  if (sum !== undefined && sum.handle !== undefined && sum.role === 'user' && sum.text.trim() !== '') {
+    s.swap = { from: sum.text, to: text, at: Date.now() }
+    return sum
+  }
+  s.swap = undefined
+  return { role: 'user', text, toolUses: [] }
+}
+
+/** At session.append (door compaction): the rebuilt history if `rowText` is core's summary row, once. */
+export function takeSwap(s: Sess, rowText: string): string | undefined {
+  const sw = s.swap
+  if (sw === undefined) return undefined
+  const same = rowText === sw.from || (sw.from.length >= 200 && rowText.startsWith(sw.from.slice(0, 200)))
+  if (!same) return undefined
+  s.swap = undefined
+  return sw.to
 }
 
 /** The messages core kept: everything after its one new summary message (re-adds ride on their handles). */
@@ -666,7 +698,7 @@ async function history($: EngineInterface, e: SessionCompactInput, kept: readonl
 const TAIL_NOTE = 'This summary is thrown away and replaced by a rebuilt history. Write one short sentence.'
 
 /** Skip mode: our history, the tail Claude Code was not handed back verbatim, then what it kept. */
-export function assembleSkip(p: PendingSkip, core: SessionCompacted): SessionCompacted {
+export function assembleSkip(p: PendingSkip, core: SessionCompacted, s: Sess): SessionCompacted {
   const kept = coreKept(p.tail, core)
   let own = p.tail
   if (kept.length > 0) {
@@ -675,7 +707,7 @@ export function assembleSkip(p: PendingSkip, core: SessionCompacted): SessionCom
     if (at < 0 || rest.length !== kept.length || rest.some((m, i) => m.handle !== kept[i]?.handle)) throw new Fallback('tail-mismatch')
     own = p.tail.slice(0, at)
   }
-  return { messages: [{ role: 'user', text: p.text, toolUses: [] }, ...own, ...kept], tokensBefore: p.tokensBefore, usage: core.usage }
+  return { messages: [summaryRow(s, core, p.text), ...own, ...kept], tokensBefore: p.tokensBefore, usage: core.usage }
 }
 
 /**
@@ -717,12 +749,13 @@ async function compactSkip($: EngineInterface, e: SessionCompactInput, next: (e:
     if (cfg.debugForceFallback === 'throw-after-core') throw new Fallback('forced-after-tail')
     // Test switch: hang, so the engine's budget runs out and the .catch handler puts the result together.
     if (cfg.debugForceFallback === 'timeout') await new Promise<void>(() => undefined)
-    const result = assembleSkip(s.pendingSkip, core)
+    const result = assembleSkip(s.pendingSkip, core, s)
     s.pendingSkip = undefined
     await log($, s, { event: 'compact', mode: 'skip', trigger: e.trigger, ms: Date.now() - t0, coreMs, tailMessages: tail.length, summarizer: cfg.summarizer, ...built.info })
     return result
   } catch (err) {
     s.pendingSkip = undefined
+    s.swap = undefined
     const reason = err instanceof Fallback ? err.reason : 'error'
     await log($, s, { event: 'fallback', mode: 'skip', stage: 'after-tail', trigger: e.trigger, reason, error: errText(err), ms: Date.now() - t0 })
     $.ui.toast(`Compaction: running Claude Code's own (${reason}); details in the plugin log`)
@@ -734,6 +767,7 @@ async function compactSkip($: EngineInterface, e: SessionCompactInput, next: (e:
 export async function compactHook($: EngineInterface, e: SessionCompactInput, next: (e: SessionCompactInput) => Promise<SessionCompactResult>, s: Sess): Promise<SessionCompactResult> {
   const cfg = s.cfg
   s.pendingSkip = undefined
+  s.swap = undefined
   if (!cfg.enabled || e.agentId !== undefined) return next(e)
   if (e.trigger === 'precompute') return cfg.skipBuiltinSummary ? { skip: 'better-compaction builds the history itself' } : next(e)
   if (cfg.skipBuiltinSummary) return compactSkip($, e, next, s)
@@ -773,6 +807,7 @@ export async function compactHook($: EngineInterface, e: SessionCompactInput, ne
   } catch (err) {
     const reason = err instanceof Fallback ? err.reason : 'error'
     await log($, s, { event: 'fallback', trigger: e.trigger, reason, error: errText(err), ms: Date.now() - t0, coreMs })
+    s.swap = undefined
     $.ui.toast(`Compaction: kept Claude Code's own summary (${reason}); details in the plugin log`)
     return core
   }

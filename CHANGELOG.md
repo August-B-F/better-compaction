@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.6
+
+- The rebuilt history now goes into Claude Code's own summary row instead of a message of its own. So the chat shows the normal collapsed "Compacted" line again, not a big user bubble with the whole history in it. Claude still reads the full rebuilt history. If that row ever doesn't come through you get a toast and Claude Code's own summary is used.
+- The note on top of the history now tells Claude to just keep going after a compaction, no "picking this back up" and no recap.
+
 ## 0.1.5
 
 - Fixed long sessions losing all recent detail. When even one line per block didn't fit, every block got cut to one line and no recent chat was left word for word. Now the newest 40% of the budget always stays as the cleaned chat and the oldest blocks get dropped instead, their part of the session keeps its one line. On 10 real points from long sessions, questions about the current state went from 73% right to 95%, and the uncompacted history got 93%. Shorter sessions that already fit are unchanged.

@@ -6,7 +6,7 @@ import { DEFAULTS } from '../hooks/lib/config'
 import { keyOf, newSess } from '../hooks/lib/engine'
 import { HEAVY_SYS, LIGHT_SYS, LINE_SYS } from '../hooks/lib/summaries'
 import { cacheGet, newCache } from '../hooks/lib/cache'
-import { coreLike, DATA, defaultModel, longSession, TPATH, TranscriptBuilder, world } from './fixtures'
+import { compactSeen, coreLike, DATA, defaultModel, longSession, TPATH, TranscriptBuilder, world } from './fixtures'
 
 const OPTS = { budgetTokens: 15000, skipBuiltinSummary: false }
 
@@ -16,11 +16,42 @@ function logRows(files: Map<string, string>): Record<string, unknown>[] {
 }
 
 describe('compaction', () => {
+  test("core's summary row stays (it shows collapsed) and gets the history once, as it is stored", { options: OPTS }, async ($, on) => {
+    const tb = longSession(30)
+    world(on, { files: { [TPATH]: tb.jsonl() } })
+    on('session.compact', (_, e) => coreLike(2)(e))
+    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    if (r.skip !== undefined) throw new Error(r.skip)
+    const first = r.messages[0] as SessionMessage
+    expect(first.handle).toBe('core-summary')
+    expect(first.text).toContain('CORE SUMMARY')
+    const row = { message: { type: 'user' as const, role: 'user' as const, content: [{ type: 'text' as const, text: first.text }] }, door: 'compaction' as const, origin: { kind: 'engine' as const }, uuid: 'row-1' }
+    const textOf = (x: Awaited<ReturnType<typeof $.session.append>>): string => (x.message?.content ?? []).map(b => (b.type === 'text' ? b.text : '')).join('')
+    const notice = await $.session.append({ ...row, message: { ...row.message, content: [{ type: 'text', text: '<local-command-stdout>Compacted</local-command-stdout>' }] }, uuid: 'row-0' })
+    expect(textOf(notice)).toBe('<local-command-stdout>Compacted</local-command-stdout>')
+    const stored = textOf(await $.session.append(row))
+    expect(stored.startsWith(MARKER + '\n')).toBe(true)
+    expect(stored).not.toContain('CORE SUMMARY')
+    expect(stored).toContain('Do not acknowledge this summary')
+    expect(textOf(await $.session.append({ ...row, uuid: 'row-2' }))).toContain('CORE SUMMARY')
+  })
+
+  test('a summary row that never gets stored is reported', { options: OPTS }, async ($, on) => {
+    const tb = longSession(30)
+    const w = world(on, { files: { [TPATH]: tb.jsonl() } })
+    on('session.compact', (_, e) => coreLike(2)(e))
+    await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    expect(w.toasts.some(t => t.includes("didn't reach"))).toBe(false)
+    await w.clock?.advance(21000)
+    expect(w.toasts.some(t => t.includes("didn't reach"))).toBe(true)
+    expect(logRows(w.files).some(x => x.event === 'swap-missed')).toBe(true)
+  })
+
   test('core summary is replaced by the rebuilt history; kept messages stay with their handles', { options: OPTS }, async ($, on) => {
     const tb = longSession(30)
     const w = world(on, { files: { [TPATH]: tb.jsonl() } })
     on('session.compact', (_, e) => coreLike(2)(e))
-    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const r = await compactSeen($, { trigger: 'auto', messages: tb.messages })
     if (r.skip !== undefined) throw new Error(r.skip)
     const first = r.messages[0] as SessionMessage
     expect(first.handle).toBe(undefined)
@@ -48,9 +79,9 @@ describe('compaction', () => {
     const tb = longSession(30)
     const w = world(on, { files: { [TPATH]: tb.jsonl() } })
     on('session.compact', (_, e) => coreLike(2)(e))
-    await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    await compactSeen($, { trigger: 'auto', messages: tb.messages })
     const n = w.prompts.length
-    const r = await $.session.compact({ trigger: 'manual', messages: tb.messages })
+    const r = await compactSeen($, { trigger: 'manual', messages: tb.messages })
     expect(w.prompts.length).toBe(n)
     expect(r.messages?.[0]?.text.startsWith(MARKER)).toBe(true)
   })
@@ -71,7 +102,7 @@ describe('compaction', () => {
     const tb = longSession(30)
     const w = world(on, { files: { [TPATH]: tb.jsonl() } })
     on('session.compact', (_, e) => coreLike(2)(e))
-    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const r = await compactSeen($, { trigger: 'auto', messages: tb.messages })
     expect(w.prompts.length).toBe(0)
     const text = r.messages?.[0]?.text ?? ''
     expect(text.startsWith(MARKER)).toBe(true)
@@ -86,7 +117,7 @@ describe('compaction', () => {
     for (let i = 13; i <= 30; i++) tb.turn(i, `Request ${i}: second stretch item ${i}. ` + 'more '.repeat(360), `Done ${i}.`)
     const w = world(on, { files: { [TPATH]: tb.jsonl() } })
     on('session.compact', (_, e) => coreLike(2)(e))
-    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const r = await compactSeen($, { trigger: 'auto', messages: tb.messages })
     const text = r.messages?.[0]?.text ?? ''
     expect(text).toContain('##### Stretch 1 of the session (compacted 1 time(s) before the newest stretch) #####')
     expect(text).toContain('##### Stretch 2 of the session (the newest stretch) #####')
@@ -106,7 +137,7 @@ describe('falling back to the built-in result', () => {
       const tb = longSession(30)
       const w = world(on, { files: { [TPATH]: tb.jsonl() } })
       on('session.compact', (_, e) => coreLike(2)(e))
-      const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+      const r = await compactSeen($, { trigger: 'auto', messages: tb.messages })
       expectCore(r)
       expect(r.messages?.length).toBe(3)
       expect(logRows(w.files).find(x => x.event === 'fallback')?.reason).toBe(step === 'overrun' ? 'overrun' : `forced-${step}`)
@@ -121,7 +152,7 @@ describe('falling back to the built-in result', () => {
       calls++
       return coreLike(2)(e)
     })
-    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const r = await compactSeen($, { trigger: 'auto', messages: tb.messages })
     expectCore(r)
     expect(calls).toBe(1)
     await w.clock?.advance(10)
@@ -132,7 +163,7 @@ describe('falling back to the built-in result', () => {
     const tb = longSession(5)
     world(on, { files: { [TPATH]: tb.jsonl() } })
     on('session.compact', (_, e) => coreLike(2)(e))
-    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const r = await compactSeen($, { trigger: 'auto', messages: tb.messages })
     expectCore(r)
   })
 
@@ -143,7 +174,7 @@ describe('falling back to the built-in result', () => {
       const c = coreLike(2)(e)
       return { ...c, messages: [...c.messages, { role: 'user' as const, text: 'extra', toolUses: [], handle: 'core-extra' }] }
     })
-    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const r = await compactSeen($, { trigger: 'auto', messages: tb.messages })
     expectCore(r)
     expect(logRows(w.files).find(x => x.event === 'fallback')?.reason).toBe('unexpected-core-shape')
   })
@@ -152,7 +183,7 @@ describe('falling back to the built-in result', () => {
     const tb = longSession(10)
     const w = world(on, { files: { [TPATH]: tb.jsonl() } })
     on('session.compact', (_, e) => coreLike(0)(e))
-    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const r = await compactSeen($, { trigger: 'auto', messages: tb.messages })
     expect(r.messages?.length).toBe(1)
     expect(logRows(w.files).find(x => x.event === 'fallback')?.reason).toBe('no-kept-messages')
   })
@@ -162,7 +193,7 @@ describe('falling back to the built-in result', () => {
     const ghost: SessionMessage = { role: 'user', text: 'a message the transcript does not have', toolUses: [], handle: 'ghost' }
     const w = world(on, { files: { [TPATH]: tb.jsonl() } })
     on('session.compact', (_, e) => coreLike(1)(e))
-    const r = await $.session.compact({ trigger: 'auto', messages: [...tb.messages, ghost] })
+    const r = await compactSeen($, { trigger: 'auto', messages: [...tb.messages, ghost] })
     expectCore(r)
     expect(logRows(w.files).find(x => x.event === 'fallback')?.reason).toBe('cut-not-found')
   })
@@ -172,7 +203,7 @@ describe('falling back to the built-in result', () => {
     tb.user('huge paste ' + 'p'.repeat(40000))
     const w = world(on, { files: { [TPATH]: tb.jsonl() } })
     on('session.compact', (_, e) => coreLike(1)(e))
-    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const r = await compactSeen($, { trigger: 'auto', messages: tb.messages })
     expectCore(r)
     expect(logRows(w.files).find(x => x.event === 'fallback')?.reason).toBe('tail-too-big')
   })
@@ -185,7 +216,7 @@ describe('falling back to the built-in result', () => {
     const isFloor = (sys: string): boolean => sys.startsWith('You write the one line')
     const w = world(on, { files: { [TPATH]: tb.jsonl() }, model: (sys, p) => (isFloor(sys) ? 'In short: Items 1 to 12 handled, value-84 at the end.' : defaultModel(sys, p)) })
     on('session.compact', (_, e) => coreLike(2)(e))
-    const r1 = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const r1 = await compactSeen($, { trigger: 'auto', messages: tb.messages })
     const text = r1.messages?.[0]?.text ?? ''
     expect(text).toContain('before the newest stretch) #####\nIn short: Items 1 to 12 handled, value-84 at the end.')
     const floorCalls = w.prompts.filter(x => isFloor(x.system))
@@ -194,7 +225,7 @@ describe('falling back to the built-in result', () => {
     expect(floorCalls[0]?.prompt).not.toContain('Request 13:')
     const log = logRows(w.files).find(x => x.event === 'compact')
     expect(log?.floor).toEqual(expect.objectContaining({ stretches: 1, written: 1 }))
-    await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    await compactSeen($, { trigger: 'auto', messages: tb.messages })
     expect(w.prompts.filter(x => isFloor(x.system)).length).toBe(1)
   })
 
@@ -211,7 +242,7 @@ describe('falling back to the built-in result', () => {
     })
     const w = world(on, { files })
     on('session.compact', (_, e) => coreLike(2)(e))
-    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const r = await compactSeen($, { trigger: 'auto', messages: tb.messages })
     const text = r.messages?.[0]?.text ?? ''
     expect(w.prompts.some(x => x.system === LIGHT_SYS || x.system === HEAVY_SYS)).toBe(false)
     expect(w.prompts.some(x => x.system === LINE_SYS)).toBe(true)
@@ -223,7 +254,7 @@ describe('falling back to the built-in result', () => {
     const tb = longSession(30)
     const w = world(on, { files: { [TPATH]: tb.jsonl() }, model: (sys, p) => (sys.startsWith('You clean up') ? defaultModel(sys, p) : undefined) })
     on('session.compact', (_, e) => coreLike(2)(e))
-    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const r = await compactSeen($, { trigger: 'auto', messages: tb.messages })
     const text = r.messages?.[0]?.text ?? ''
     expect(text.startsWith(MARKER)).toBe(true)
     // Every later round asked only for heavy and line: no block went to the light step twice.
@@ -242,7 +273,7 @@ describe('falling back to the built-in result', () => {
     const tb = longSession(30)
     const w = world(on, { files: { [TPATH]: tb.jsonl() }, model: () => undefined })
     on('session.compact', (_, e) => coreLike(2)(e))
-    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const r = await compactSeen($, { trigger: 'auto', messages: tb.messages })
     expect(r.messages?.[0]?.text.startsWith(MARKER)).toBe(true)
     const log = logRows(w.files).find(x => x.event === 'compact')
     expect((log?.standInsUsed as number) > 0).toBe(true)
@@ -252,9 +283,9 @@ describe('falling back to the built-in result', () => {
     const tb = longSession(10)
     const w = world(on, { files: { [TPATH]: tb.jsonl() } })
     on('session.compact', (_, e) => (e.trigger === 'manual' ? { skip: 'vetoed' } : coreLike(2)(e)))
-    expectCore(await $.session.compact({ trigger: 'precompute', messages: tb.messages }))
-    expectCore(await $.session.compact({ trigger: 'auto', agentId: 'agent-1', messages: tb.messages }))
-    expect((await $.session.compact({ trigger: 'manual', messages: tb.messages })).skip).toBe('vetoed')
+    expectCore(await compactSeen($, { trigger: 'precompute', messages: tb.messages }))
+    expectCore(await compactSeen($, { trigger: 'auto', agentId: 'agent-1', messages: tb.messages }))
+    expect((await compactSeen($, { trigger: 'manual', messages: tb.messages })).skip).toBe('vetoed')
     expect(w.prompts.length).toBe(0)
   })
 
@@ -262,7 +293,7 @@ describe('falling back to the built-in result', () => {
     const tb = longSession(10)
     world(on, { files: { [TPATH]: tb.jsonl() } })
     on('session.compact', (_, e) => coreLike(2)(e))
-    expectCore(await $.session.compact({ trigger: 'auto', messages: tb.messages }))
+    expectCore(await compactSeen($, { trigger: 'auto', messages: tb.messages }))
   })
 
   test('non-ASCII text survives the byte reads', { options: OPTS }, async ($, on) => {
@@ -270,7 +301,7 @@ describe('falling back to the built-in result', () => {
     for (let i = 1; i <= 6; i++) tb.turn(i, `Request ${i} with a non-ASCII word: smörgåsbord ${'ö'.repeat(3000)}`, `Done ${i}.`)
     world(on, { files: { [TPATH]: tb.jsonl() } })
     on('session.compact', (_, e) => coreLike(2)(e))
-    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const r = await compactSeen($, { trigger: 'auto', messages: tb.messages })
     expect(r.messages?.[0]?.text).toContain('Request 1 with a non-ASCII word: smörgåsbord')
   })
 })
@@ -289,7 +320,7 @@ describe('skipping the built-in summary', () => {
     const w = world(on, { files: { [TPATH]: tb.jsonl() } })
     const calls: Call[] = []
     recordCore(on, calls)
-    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const r = await compactSeen($, { trigger: 'auto', messages: tb.messages })
     if (r.skip !== undefined) throw new Error(r.skip)
     expect(calls.length).toBe(1)
     const tailN = calls[0]?.n ?? 0
@@ -309,7 +340,7 @@ describe('skipping the built-in summary', () => {
     const w = world(on, { files: { [TPATH]: tb.jsonl() } })
     const calls: Call[] = []
     recordCore(on, calls)
-    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const r = await compactSeen($, { trigger: 'auto', messages: tb.messages })
     expect(calls.map(c => c.n)).toEqual([tb.messages.length])
     expect(r.messages?.[0]?.text).toContain('CORE SUMMARY')
     expect(logRows(w.files).find(x => x.event === 'fallback')?.stage).toBe('before-tail')
@@ -320,7 +351,7 @@ describe('skipping the built-in summary', () => {
     const w = world(on, { files: { [TPATH]: tb.jsonl() } })
     const calls: Call[] = []
     recordCore(on, calls)
-    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const r = await compactSeen($, { trigger: 'auto', messages: tb.messages })
     expect(calls.length).toBe(2)
     expect(calls[1]?.n).toBe(tb.messages.length)
     expect(calls[1]?.instructions).toBe(undefined)
@@ -333,7 +364,7 @@ describe('skipping the built-in summary', () => {
     world(on, { files: { [TPATH]: tb.jsonl() } })
     const calls: Call[] = []
     recordCore(on, calls)
-    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const r = await compactSeen($, { trigger: 'auto', messages: tb.messages })
     expect(calls.length).toBe(1)
     expect(r.messages?.[0]?.text.startsWith(MARKER)).toBe(true)
     expect(r.messages?.some(m => m.text.includes('CORE SUMMARY'))).toBe(false)
@@ -344,7 +375,7 @@ describe('skipping the built-in summary', () => {
     world(on, { files: { [TPATH]: tb.jsonl() } })
     const calls: Call[] = []
     recordCore(on, calls)
-    const r = await $.session.compact({ trigger: 'precompute', messages: tb.messages })
+    const r = await compactSeen($, { trigger: 'precompute', messages: tb.messages })
     expect(typeof r.skip).toBe('string')
     expect(calls.length).toBe(0)
   })
