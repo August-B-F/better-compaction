@@ -3,7 +3,7 @@
 // history. Every failure ends in Claude Code's own compaction result, untouched.
 
 import type { EngineInterface, SessionCompactInput, SessionCompacted, SessionCompactResult, SessionMessage } from 'claude-code'
-import { blockHashOf, blockRaw, makeBlocks, PROMPT_VERSION, type Block } from './blocks'
+import { blockHashOf, blockRaw, LIGHT_HEAVY_FROM, makeBlocks, PROMPT_VERSION, type Block } from './blocks'
 import { cacheGet, cachePut, cacheTouch, cleanup, joinPath, newCache, type CacheState } from './cache'
 import { SUMMARY_MODEL, type Config } from './config'
 import { hashText } from './hash'
@@ -158,8 +158,23 @@ export function refreshTranscript($: EngineInterface, s: Sess): Promise<void> {
   return p
 }
 
-export function keyOf(s: Sess, b: Block): string {
-  return hashText(`${s.cfg.summarizer}|${PROMPT_VERSION}|${blockHashOf(b)}`)
+export function keyOf(s: Sess, b: Block, version = PROMPT_VERSION): string {
+  return hashText(`${s.cfg.summarizer}|${version}|${blockHashOf(b)}`)
+}
+
+/**
+ * A block summarised under an older prompt version whose light and heavy texts still hold: those
+ * become known tiers, so only the line is asked for again.
+ */
+async function seedFromOld($: EngineInterface, s: Sess, b: Block, k: string, now: number): Promise<void> {
+  if (s.partial.has(k)) return
+  for (const v of LIGHT_HEAVY_FROM) {
+    const old = await cacheGet($, s.cache, keyOf(s, b, v), now)
+    if (old !== undefined) {
+      s.partial.set(k, { light: old.light, heavy: old.heavy })
+      return
+    }
+  }
 }
 
 /** The live session's blocks (the newest one still open). */
@@ -213,7 +228,9 @@ async function missing($: EngineInterface, s: Sess, blocks: readonly Block[]): P
     const k = keyOf(s, b)
     if (s.standIns.has(k) || (s.fails.get(k) ?? 0) >= MAX_FAILS) continue
     if ((await cacheGet($, s.cache, k, now)) !== undefined) continue
-    if (b.events.some(e => e.raw === null)) continue
+    await seedFromOld($, s, b, k, now)
+    // Without the raw text only a block whose light text is known can still be summarised.
+    if (b.events.some(e => e.raw === null) && s.partial.get(k)?.light === undefined) continue
     out.push(b)
   }
   return out

@@ -1,6 +1,10 @@
 import { describe, expect, test } from 'claude-code/testing'
 import type { SessionMessage } from 'claude-code'
-import { MARKER } from '../hooks/lib/transcript'
+import { buildStretches, MARKER, Transcript } from '../hooks/lib/transcript'
+import { makeBlocks } from '../hooks/lib/blocks'
+import { DEFAULTS } from '../hooks/lib/config'
+import { keyOf, newSess } from '../hooks/lib/engine'
+import { HEAVY_SYS, LIGHT_SYS, LINE_SYS } from '../hooks/lib/summaries'
 import { cacheGet, newCache } from '../hooks/lib/cache'
 import { coreLike, DATA, defaultModel, longSession, TPATH, TranscriptBuilder, world } from './fixtures'
 
@@ -192,6 +196,27 @@ describe('falling back to the built-in result', () => {
     expect(log?.floor).toEqual(expect.objectContaining({ stretches: 1, written: 1 }))
     await $.session.compact({ trigger: 'auto', messages: tb.messages })
     expect(w.prompts.filter(x => isFloor(x.system)).length).toBe(1)
+  })
+
+  test('blocks cached under the p1 prompts keep their light and heavy texts and only get a new line', { options: OPTS }, async ($, on) => {
+    const tb = longSession(30)
+    // The cache as 0.1.3 left it: every block summarised under p1.
+    const tx = new Transcript()
+    tx.feed(tb.jsonl(), true)
+    const s = newSess(DEFAULTS)
+    const files: Record<string, string> = { [TPATH]: tb.jsonl() }
+    makeBlocks(buildStretches(tx.chain()).stretches, true).forEach((b, i) => {
+      const k = keyOf(s, b, 'p1')
+      files[`${DATA}/summaries/${k.slice(0, 2)}/${k}.json`] = JSON.stringify({ v: 1, by: 'sonnet', light: `OLD LIGHT ${i}`, heavy: `OLD HEAVY ${i}`, line: `OLD LINE ${i}`, t: Date.now() })
+    })
+    const w = world(on, { files })
+    on('session.compact', (_, e) => coreLike(2)(e))
+    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const text = r.messages?.[0]?.text ?? ''
+    expect(w.prompts.some(x => x.system === LIGHT_SYS || x.system === HEAVY_SYS)).toBe(false)
+    expect(w.prompts.some(x => x.system === LINE_SYS)).toBe(true)
+    expect(text).toContain('OLD LIGHT')
+    expect(text).not.toContain('OLD LINE')
   })
 
   test('light done, heavy and line failing: the light text is kept and reused, the rest comes from the script', { options: OPTS }, async ($, on) => {

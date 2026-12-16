@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.4
+
+- New one-line summary prompt. The old one repeated your request, which is already shown word for word right above the line, so lines came out crammed. The new lines skip the request and keep the result plus the next most important fact, with the numbers. Tested against three other prompts on the recall quiz, it kept the most and read the best.
+- Blocks summarised by an older version keep their longer summaries, only the one-liner gets written again.
+
 ## 0.1.3
 
 - Every older stretch gets one line under its header on what it covered, written by the summariser model in the background and cached. These lines are counted first and never dropped, so a long session no longer loses its oldest stretches completely. If a line isn't ready, a script line listing the requests stands in.

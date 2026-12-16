@@ -21,10 +21,13 @@ export const HEAVY_SYS =
   'and corrections verbatim, exact paths, numbers and names that later work may need, decisions and the outcome. ' +
   "Output '=== BLOCK n ===' headers."
 
+// Round 4a3 (2026-12-16): the old line prompt restated the request, which is printed verbatim right
+// above the line anyway. This one kept the most one-line recall and read best of four prompts tested.
 export const LINE_SYS =
-  'Re-compress each summarised block of a Claude Code session to ONE line of at most 25 words: what was ' +
-  'asked, what was done or decided, the key result. Keep a user rule verbatim if the block set one. ' +
-  "Output '=== BLOCK n ===' headers, one line under each."
+  'Re-compress each summarised block of a Claude Code session to at most two short plain sentences, 35 words ' +
+  "in all. The user's own message is shown verbatim next to it, so do not restate the request. Say what was " +
+  'done or decided and the result, then the next most important fact, keeping exact numbers, names, paths and ' +
+  "versions. No semicolons, no lists. Output '=== BLOCK n ===' headers, the text under each on one line."
 
 export type TierName = 'light' | 'heavy' | 'line'
 export type Tiers = { light: string; heavy: string; line: string }

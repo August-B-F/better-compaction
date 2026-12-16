@@ -5,7 +5,9 @@ import { hashText } from './hash'
 import { rawHashOf, type Ev } from './transcript'
 
 /** Bump when the summary prompts change, so old cache entries are not reused. */
-export const PROMPT_VERSION = 'p1'
+export const PROMPT_VERSION = 'p2'
+/** Older prompt versions whose light and heavy texts are still current (p2 only changed the line prompt). */
+export const LIGHT_HEAVY_FROM: readonly string[] = ['p1']
 
 export type Block = {
   events: Ev[]
