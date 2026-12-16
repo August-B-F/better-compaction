@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2
+
+- When a compaction has to write summaries itself and runs out of time, the finished work is kept now. Each batch is done all the way before the next starts, newest blocks first, half-done summaries are reused on the next try, and anything still missing gets the script summary instead of a cut of the raw log. Before this, a compaction with nothing prepared could spend 2 min on Sonnet and then show none of it.
+
 ## 0.1.1
 
 - `skipBuiltinSummary` is on by default now. Compaction takes a few seconds instead of about 2 min, and the full built-in compaction still runs if better-compaction fails.

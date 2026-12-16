@@ -78,7 +78,8 @@ export type CompleteFn = (req: { system: string; prompt: string; maxTokens: numb
 
 export type SumStats = { calls: number; failedCalls: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }
 
-export type SumItem = { id: string; raw: string; s4: string }
+/** `known`: tiers a model already wrote in an earlier, unfinished try; only the rest is asked for. */
+export type SumItem = { id: string; raw: string; s4: string; known?: Partial<Tiers> }
 
 export type SumOutcome = {
   /** Every item that was attempted: its tiers and which of them are stand-ins (a failed or dropped answer). */
@@ -109,9 +110,10 @@ async function pool<T>(tasks: (() => Promise<T>)[], n: number): Promise<T[]> {
 /**
  * Summarises items with a model, as the benchmark did: light from the raw blocks in batches of up to
  * 60,000 characters, a single retry for a block the answer left out, then heavy and line from the
- * light summaries in batches of up to 40,000 characters, each with the same retry. A block whose
- * light summary failed gets the benchmark's stand-ins (the cleaned log cut to 3,000 characters, then
- * its first 60 or 25 words) and no further calls.
+ * light summaries in batches of up to 40,000 characters, each with the same retry. Each raw batch is
+ * taken all the way to line before the next one starts. Tiers in `known` are not asked for again.
+ * A missing tier gets the benchmark's stand-in (the cleaned log cut to 3,000 characters, then its
+ * first 60 or 25 words) and is listed in `standIn`; the caller decides what to show instead.
  */
 export async function summarizeWithModel(
   items: readonly SumItem[],
@@ -139,52 +141,56 @@ export async function summarizeWithModel(
   }
 
   const light = new Map<number, string>()
+  const re: Record<'heavy' | 'line', Map<number, string>> = { heavy: new Map(), line: new Map() }
+  items.forEach((it, i) => {
+    if (it.known?.light) light.set(i, it.known.light)
+    if (it.known?.heavy) re.heavy.set(i, it.known.heavy)
+    if (it.known?.line) re.line.set(i, it.known.line)
+  })
   const attempted = new Set<number>()
-  const groups = batches(items.map(it => it.raw.length), 60000)
-  await pool(groups.map(idx => async () => {
+  // Each batch is finished (light, then heavy and line) before the pool takes the next one, so a
+  // deadline leaves whole blocks done instead of every block half done.
+  const runGroup = async (idx: number[]): Promise<void> => {
     if (expired()) return
     idx.forEach(i => attempted.add(i))
-    const body = idx.map((i, k) => `=== BLOCK ${k + 1} ===\n` + (items[i] as SumItem).raw).join('\n\n')
-    const prompt = body + `\n\nWrite one cleaned-up version per block, each starting with its header line '=== BLOCK n ===' (blocks 1..${idx.length}).`
-    const got = splitMarked(await call(LIGHT_SYS, prompt, 32000))
-    idx.forEach((i, k) => {
-      const t = got.get(k + 1)
-      if (t) light.set(i, t)
-    })
-  }), conc)
-  const lightRetry = [...attempted].filter(i => !light.has(i))
-  await pool(lightRetry.map(i => async () => {
-    if (expired()) return
-    const prompt = '=== BLOCK 1 ===\n' + (items[i] as SumItem).raw + "\n\nWrite the cleaned-up version, starting with '=== BLOCK 1 ==='."
-    const t = splitMarked(await call(LIGHT_SYS, prompt, 32000)).get(1)
-    if (t) light.set(i, t)
-  }), conc)
-
-  const realLight = [...light.keys()].sort((a, b) => a - b)
-  const out = new Map<string, Tiers & { standIn: TierName[] }>()
-  const re: Record<'heavy' | 'line', Map<number, string>> = { heavy: new Map(), line: new Map() }
-  const reTasks: (() => Promise<void>)[] = []
-  for (const [tier, sys] of [['heavy', HEAVY_SYS], ['line', LINE_SYS]] as const) {
-    const lg = batches(realLight.map(i => (light.get(i) as string).length), 40000).map(g => g.map(j => realLight[j] as number))
-    for (const idx of lg) {
-      reTasks.push(async () => {
+    const need = idx.filter(i => !light.has(i))
+    if (need.length > 0) {
+      const body = need.map((i, k) => `=== BLOCK ${k + 1} ===\n` + (items[i] as SumItem).raw).join('\n\n')
+      const prompt = body + `\n\nWrite one cleaned-up version per block, each starting with its header line '=== BLOCK n ===' (blocks 1..${need.length}).`
+      const got = splitMarked(await call(LIGHT_SYS, prompt, 32000))
+      need.forEach((i, k) => {
+        const t = got.get(k + 1)
+        if (t) light.set(i, t)
+      })
+      for (const i of need) {
+        if (light.has(i) || expired()) continue
+        const one = '=== BLOCK 1 ===\n' + (items[i] as SumItem).raw + "\n\nWrite the cleaned-up version, starting with '=== BLOCK 1 ==='."
+        const t = splitMarked(await call(LIGHT_SYS, one, 32000)).get(1)
+        if (t) light.set(i, t)
+      }
+    }
+    for (const [tier, sys] of [['heavy', HEAVY_SYS], ['line', LINE_SYS]] as const) {
+      const todo = idx.filter(i => light.has(i) && !re[tier].has(i))
+      const lg = batches(todo.map(i => (light.get(i) as string).length), 40000).map(g => g.map(j => todo[j] as number))
+      for (const sub of lg) {
         if (expired()) return
-        const body = idx.map((i, k) => `=== BLOCK ${k + 1} ===\n${light.get(i) as string}`).join('\n\n')
+        const body = sub.map((i, k) => `=== BLOCK ${k + 1} ===\n${light.get(i) as string}`).join('\n\n')
         const got = splitMarked(await call(sys, body, 16000))
-        idx.forEach((i, k) => {
+        sub.forEach((i, k) => {
           const t = got.get(k + 1)
           if (t) re[tier].set(i, t)
         })
-        for (const i of idx) {
+        for (const i of sub) {
           if (re[tier].has(i) || expired()) continue
           const t = splitMarked(await call(sys, `=== BLOCK 1 ===\n${light.get(i) as string}`, 16000)).get(1)
           if (t) re[tier].set(i, t)
         }
-      })
+      }
     }
   }
-  await pool(reTasks, conc)
+  await pool(batches(items.map(it => it.raw.length), 60000).map(idx => () => runGroup(idx)), conc)
 
+  const out = new Map<string, Tiers & { standIn: TierName[] }>()
   for (const i of attempted) {
     const it = items[i] as SumItem
     const standIn: TierName[] = []

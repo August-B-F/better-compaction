@@ -2,7 +2,7 @@ import { describe, expect, test } from 'claude-code/testing'
 import type { SessionMessage } from 'claude-code'
 import { MARKER } from '../hooks/lib/transcript'
 import { cacheGet, newCache } from '../hooks/lib/cache'
-import { coreLike, DATA, longSession, TPATH, TranscriptBuilder, world } from './fixtures'
+import { coreLike, DATA, defaultModel, longSession, TPATH, TranscriptBuilder, world } from './fixtures'
 
 const OPTS = { budgetTokens: 15000, skipBuiltinSummary: false }
 
@@ -171,6 +171,25 @@ describe('falling back to the built-in result', () => {
     const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
     expectCore(r)
     expect(logRows(w.files).find(x => x.event === 'fallback')?.reason).toBe('tail-too-big')
+  })
+
+  test('light done, heavy and line failing: the light text is kept and reused, the rest comes from the script', { options: OPTS }, async ($, on) => {
+    const tb = longSession(30)
+    const w = world(on, { files: { [TPATH]: tb.jsonl() }, model: (sys, p) => (sys.startsWith('You clean up') ? defaultModel(sys, p) : undefined) })
+    on('session.compact', (_, e) => coreLike(2)(e))
+    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const text = r.messages?.[0]?.text ?? ''
+    expect(text.startsWith(MARKER)).toBe(true)
+    // Every later round asked only for heavy and line: no block went to the light step twice.
+    const light = w.prompts.filter(x => x.system.startsWith('You clean up'))
+    expect(light.length > 0).toBe(true)
+    for (let i = 1; i <= 30; i++) expect(light.filter(x => x.prompt.includes(`Request ${i}: please`)).length <= 1).toBe(true)
+    // Short and one-line summaries come from the script (the reply's first sentence), not from the cut raw log.
+    // Each entry starts with the request verbatim; the summary is the line after.
+    const short = [...text.matchAll(/--- Block \d+ \((?:short summary|one-line summary)\) ---\n([\s\S]*?)(?:\n\n|$)/g)]
+      .map(m => (m[1] as string).split('\n').filter(l => !l.startsWith('USER (verbatim)')).join(' '))
+    expect(short.length > 0).toBe(true)
+    expect(short.every(x => x.startsWith('Done with request'))).toBe(true)
   })
 
   test('model errors: stand-ins, still a rebuilt history', { options: OPTS }, async ($, on) => {

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 import { assistantEvent, toolResultEvent, toolUseEvent, userEvent } from '../hooks/lib/transcript'
-import { batches, cutAtSentence, HEAVY_SYS, keyTokens, LIGHT_SYS, scriptTiers, splitMarked, summarizeWithModel, type CompleteFn } from '../hooks/lib/summaries'
+import { batches, cutAtSentence, HEAVY_SYS, keyTokens, LIGHT_SYS, LINE_SYS, scriptTiers, splitMarked, summarizeWithModel, type CompleteFn } from '../hooks/lib/summaries'
 import { defaultModel } from './fixtures'
 
 describe('model answers', () => {
@@ -44,6 +44,32 @@ describe('model answers', () => {
     const t = out.done.get('k')
     expect(t?.light).toBe('one two three four')
     expect(t?.standIn).toEqual(['light', 'heavy', 'line'])
+  })
+
+  test('tiers known from an earlier try are not asked for again', async () => {
+    const calls: string[] = []
+    const complete: CompleteFn = async req => {
+      calls.push(req.system)
+      return { text: defaultModel(req.system, req.prompt) }
+    }
+    const out = await summarizeWithModel([{ id: 'k', raw: 'raw', s4: 's', known: { light: 'L', heavy: 'H' } }], complete)
+    expect(calls).toEqual([LINE_SYS])
+    expect(out.done.get('k')).toEqual({ light: 'L', heavy: 'H', line: 'LINE summary of block 1.', standIn: [] })
+  })
+
+  test('a deadline leaves whole batches done, not every block half done', async () => {
+    // 40,000 characters each: two batches of one block.
+    const items = [0, 1].map(i => ({ id: `k${i}`, raw: 'r'.repeat(40000), s4: `s4 ${i}` }))
+    let n = 0
+    let isOver = false
+    const complete: CompleteFn = async req => {
+      if (++n === 3) isOver = true
+      return { text: defaultModel(req.system, req.prompt) }
+    }
+    const out = await summarizeWithModel(items, complete, { concurrency: 1, isExpired: () => isOver })
+    expect(n).toBe(3)
+    expect(out.done.get('k0')?.standIn).toEqual([])
+    expect(out.undone).toEqual(['k1'])
   })
 
   test('nothing is started once time is up', async () => {

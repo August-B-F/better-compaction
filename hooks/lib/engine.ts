@@ -9,7 +9,7 @@ import { SUMMARY_MODEL, type Config } from './config'
 import { hashText } from './hash'
 import { fitLayout, guessSizes, HDR_TIERS, renderLayout, tierCounts, type LayoutBlock } from './layout'
 import { logWrite, newLog, setLogTarget, type LogState } from './log'
-import { newStats, scriptTiers, standInTiers, summarizeWithModel, type CompleteFn, type SumStats, type Tiers } from './summaries'
+import { newStats, scriptTiers, summarizeWithModel, type CompleteFn, type SumStats, type Tiers } from './summaries'
 import { buildStretches, MARKER, messageFingerprints, Transcript, type Ev } from './transcript'
 
 const CHUNK = 4 * 1024 * 1024
@@ -35,6 +35,8 @@ export type Sess = {
   txChain: Promise<unknown>
   fails: Map<string, number>
   standIns: Map<string, Tiers>
+  /** Tiers a model wrote for a block whose other tiers are still missing (time ran out); reused on the next try. */
+  partial: Map<string, Partial<Tiers>>
   prep: { isRunning: boolean; lastStart: number }
   idle: { isRunning: boolean }
   nb: { lastAt: number; lastTokens: number }
@@ -56,6 +58,7 @@ export function newSess(cfg: Config): Sess {
     txChain: Promise.resolve(),
     fails: new Map(),
     standIns: new Map(),
+    partial: new Map(),
     prep: { isRunning: false, lastStart: 0 },
     idle: { isRunning: false },
     nb: { lastAt: 0, lastTokens: 0 },
@@ -221,7 +224,8 @@ async function summarizeBlocks($: EngineInterface, s: Sess, blocks: readonly Blo
   const by = s.cfg.summarizer
   if (by === 'script' || blocks.length === 0) return { ...newStats(), blocks: 0, standIns: 0, ms: 0 }
   const model = SUMMARY_MODEL[by]
-  const items = blocks.map(b => ({ id: keyOf(s, b), raw: blockRaw(b) ?? '', s4: b.s4 }))
+  const byId = new Map(blocks.map(b => [keyOf(s, b), b] as const))
+  const items = blocks.map(b => ({ id: keyOf(s, b), raw: blockRaw(b) ?? '', s4: b.s4, known: s.partial.get(keyOf(s, b)) }))
   const complete: CompleteFn = async req => {
     const left = deadline === undefined ? 600000 : Math.max(5000, deadline - Date.now())
     try {
@@ -243,6 +247,7 @@ async function summarizeBlocks($: EngineInterface, s: Sess, blocks: readonly Blo
   let standIns = 0
   for (const [id, t] of out.done) {
     if (t.standIn.length === 0) {
+      s.partial.delete(id)
       try {
         await cachePut($, s.cache, id, t, by, Date.now())
       } catch {
@@ -250,12 +255,24 @@ async function summarizeBlocks($: EngineInterface, s: Sess, blocks: readonly Blo
       }
     } else {
       standIns++
+      const real: Partial<Tiers> = {}
+      for (const k of ['light', 'heavy', 'line'] as const) if (!t.standIn.includes(k)) real[k] = t[k]
+      if (Object.keys(real).length > 0) s.partial.set(id, real)
       const n = (s.fails.get(id) ?? 0) + 1
       s.fails.set(id, n)
-      if (n >= MAX_FAILS) s.standIns.set(id, { light: t.light, heavy: t.heavy, line: t.line })
+      const b = byId.get(id)
+      if (n >= MAX_FAILS) s.standIns.set(id, b ? fallbackTiers(s, b) : { light: t.light, heavy: t.heavy, line: t.line })
     }
   }
   return { ...out.stats, blocks: out.done.size, standIns, ms: Date.now() - t0 }
+}
+
+/**
+ * Tiers for a block with no finished model summary: what a model already wrote for it, the rest from
+ * the script summariser (no call), which beats cutting the raw log.
+ */
+function fallbackTiers(s: Sess, b: Block): Tiers {
+  return { ...scriptTiers(b.events), ...(s.partial.get(keyOf(s, b)) ?? {}) }
 }
 
 /**
@@ -506,7 +523,8 @@ async function history($: EngineInterface, e: SessionCompactInput, kept: readonl
     const fit = fitLayout(lbs, layoutBudget, cpt, current)
     const need = fit.assign.map((t, i) => (t !== null && t !== 'S4' && (lbs[i] as LayoutBlock).light === undefined && horizon.has(blocks[i] as Block) ? i : -1)).filter(i => i >= 0)
     if (need.length === 0 || Date.now() > deadline) break
-    const todo = await missing($, s, need.map(i => blocks[i] as Block))
+    // Newest first: they show with the most detail, so they matter most if time runs out.
+    const todo = (await missing($, s, need.map(i => blocks[i] as Block))).reverse()
     if (todo.length === 0) break
     sum.rounds++
     const r = await summarizeBlocks($, s, todo, deadline)
@@ -516,11 +534,11 @@ async function history($: EngineInterface, e: SessionCompactInput, kept: readonl
     sum.ms += r.ms
     for (const i of need) await fill(i)
   }
-  // Anything still missing gets the benchmark's stand-ins, then the final fit uses real sizes only.
+  // Anything still missing gets fallback tiers, then the final fit uses real sizes only.
   const standIn = new Set<number>()
   lbs.forEach((lb, i) => {
     if (lb.light !== undefined) return
-    const t = standInTiers((blocks[i] as Block).s4)
+    const t = fallbackTiers(s, blocks[i] as Block)
     lb.light = t.light
     lb.heavy = t.heavy
     lb.line = t.line
