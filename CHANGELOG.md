@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.5
+
+- Fixed long sessions losing all recent detail. When even one line per block didn't fit, every block got cut to one line and no recent chat was left word for word. Now the newest 40% of the budget always stays as the cleaned chat and the oldest blocks get dropped instead, their part of the session keeps its one line. On 10 real points from long sessions, questions about the current state went from 73% right to 95%, and the uncompacted history got 93%. Shorter sessions that already fit are unchanged.
+
 ## 0.1.4
 
 - New one-line summary prompt. The old one repeated your request, which is already shown word for word right above the line, so lines came out crammed. The new lines skip the request and keep the result plus the next most important fact, with the numbers. Tested against three other prompts on the recall quiz, it kept the most and read the best.

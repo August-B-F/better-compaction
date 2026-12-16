@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'claude-code/testing'
-import { assignByAge, fitLayout, HDR_TIERS, layoutLength, renderLayout, type LayoutBlock } from '../hooks/lib/layout'
+import { assignByAge, fitLayout, HDR_TIERS, layoutLength, renderLayout, S4_SHARE, type LayoutBlock } from '../hooks/lib/layout'
 
 const CPT = 2.4
 
@@ -56,6 +56,24 @@ describe('budget fitting', () => {
     expect(fit.assign[0]).toBe(null)
     expect(fit.assign[fit.dropped]).toBe('line')
     expect(fit.tokens <= 2000).toBe(true)
+  })
+
+  test('a long session keeps its newest blocks as cleaned log and drops old blocks, instead of making everything one line', () => {
+    // 300 blocks of 1,000 tokens whose long user messages make even the one-line tier far too big for the budget.
+    const bl = blocks(300, 2400).map(b => ({ ...b, uv: 'USER (verbatim): ' + 'u'.repeat(1500) }))
+    const fit = fitLayout(bl, 30000, CPT, 0)
+    expect(fit.tokens <= 30000).toBe(true)
+    expect(fit.dropped > 0).toBe(true)
+    expect(fit.assign.slice(0, fit.dropped).every(t => t === null)).toBe(true)
+    expect(fit.assign.filter(t => t === 'S4').length >= 5).toBe(true)
+    expect(fit.assign[299]).toBe('S4')
+    expect(fit.a <= S4_SHARE * 30000).toBe(true)
+  })
+
+  test('a session that fits with enough cleaned log keeps the plain fit (nothing dropped)', () => {
+    const fit = fitLayout(blocks(40, 2400), 45000, CPT, 0)
+    expect(fit.dropped).toBe(0)
+    expect(fit.a >= S4_SHARE * 45000).toBe(true)
   })
 
   test('the floor: a line under each older stretch header, counted in the size, kept when every block of its stretch is dropped', () => {

@@ -130,8 +130,49 @@ export function renderLayout(blocks: readonly LayoutBlock[], assign: Assignment,
 
 export type Fit = { assign: Assignment; a: number; tokens: number; dropped: number }
 
-/** Largest age boundary a with the rendered layout within budgetTokens (layouts.layout_budget). */
+/** Share of the layout budget the newest blocks always keep as cleaned log (round 4b, fit_fixed). */
+export const S4_SHARE = 0.4
+
+/**
+ * The layout fit. The largest age boundary a that fits without dropping anything, as long as that
+ * keeps at least S4_SHARE of the budget as cleaned log. In long sessions it doesn't: there the old fit
+ * fell back to a = 0, every block one line and no cleaned log at all. Then a stays at that share (or
+ * the largest boundary below it) and the fewest oldest blocks are dropped instead; their stretch keeps
+ * its floor line. Never drops a block that would show in full or as a summary.
+ */
 export function fitLayout(blocks: readonly LayoutBlock[], budgetTokens: number, cpt: number, current: number, header = HDR_TIERS, floor: Floor = []): Fit {
+  const f0 = fitByAge(blocks, budgetTokens, cpt, current, header, floor)
+  const cap = S4_SHARE * budgetTokens
+  if (f0.a >= cap && f0.dropped === 0) return f0
+  const cands = [0]
+  let age = 0
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    age += estTok((blocks[i] as LayoutBlock).s4.length, cpt)
+    cands.push(age)
+  }
+  const ok = cands.filter(c => c + 0.5 <= cap)
+  for (const c of (ok.length > 0 ? ok : [0]).reverse()) {
+    const a = c + 0.5
+    const all = assignByAge(blocks, a, cpt)
+    const dropFirst = (k: number): Assignment => all.map((t, i) => (i < k ? null : t))
+    const size = (k: number): number => estTok(layoutLength(blocks, dropFirst(k), current, header, floor), cpt)
+    let l = 0
+    let h = blocks.length
+    while (l < h) {
+      const m = (l + h) >> 1
+      if (size(m) <= budgetTokens) h = m
+      else l = m + 1
+    }
+    // Dropping into the cleaned-log or summary band would lose recent work: try a smaller a.
+    if (all.slice(0, l).some(t => t === 'S4' || t === 'light')) continue
+    if (size(l) > budgetTokens) continue
+    return { assign: dropFirst(l), a, tokens: size(l), dropped: l }
+  }
+  return f0
+}
+
+/** Largest age boundary a with the rendered layout within budgetTokens (layouts.layout_budget). */
+function fitByAge(blocks: readonly LayoutBlock[], budgetTokens: number, cpt: number, current: number, header: string, floor: Floor): Fit {
   const cands = [0]
   let age = 0
   for (let i = blocks.length - 1; i >= 0; i--) {
