@@ -1,14 +1,18 @@
 name,value,unit,source
 auto_compact_point,367000,tokens,Claude Code auto-compact point in the sessions measured
 first_call_after_builtin,63500,tokens,median context of the first API call after a built-in compaction (27 compactions)
-extra_after_compaction,25000,tokens,45k budget minus the built-in result in the same sessions (median about 20k)
+extra_after_compaction,19000,tokens,45k minus the typical built-in result (median 26k over 99 compactions)
 calls_per_cycle,126,API calls,median API calls between two built-in compactions
 cached_prefix,29000,tokens,system prompt and tools that stay cached across a compaction
 output_per_cycle,122000,tokens,thinking plus visible output per cycle
 core_summary_usd,0.28,USD,one built-in summary call (reads the session from cache and writes the summary)
-summaries_sonnet_usd,0.77,USD,tier summaries per cycle of work with Sonnet (about 266k tokens in the benchmark)
-summaries_haiku_usd,0.04,USD,same token counts at Haiku prices
+tail_core_usd,0.05,USD,skip setting: Claude Code's own step over the newest messages only (estimate)
+summaries_sonnet_usd,0.77,USD,tier summaries per stretch of work with Sonnet (about 266k tokens in the benchmark)
+summaries_haiku_usd,0.09,USD,same with Haiku (about a tenth of Sonnet in the follow-up run)
 summaries_script_usd,0,USD,no model call
+recall_sonnet_pct,77.5,percent,follow-up run (same questions for all three)
+recall_haiku_pct,75.3,percent,follow-up run
+recall_script_pct,71.6,percent,follow-up run
 price_cache_read,0.20,USD per million,Opus 5.5 cache read
 price_cache_write,8.00,USD per million,Opus 5.5 one-hour cache write
 price_output,20.00,USD per million,Opus 5.5 output

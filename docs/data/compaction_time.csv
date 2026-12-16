@@ -1,0 +1,4 @@
+label,note,color,min_s,p25_s,median_s,p75_s,max_s
+Built-in compaction,93 real ones (6 precomputed took 0 s),builtin,50.7,89.6,113.8,155.6,296.6
+better-compaction,waits for the built-in summary + 2 to 5 ms,better,50.7,89.6,113.8,155.6,296.6
+better-compaction with skip on,test sessions,better,2.8,2.8,2.8,2.8,8.0

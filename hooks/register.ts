@@ -8,7 +8,7 @@ import type { EngineInterface, Register, Timer } from 'claude-code'
 import { fullOutputFile, trimBashOutput } from './lib/bashtrim'
 import { joinPath } from './lib/cache'
 import { readConfig } from './lib/config'
-import { compactHook, log, maybeCleanup, newSess, onIdle, prepare, setUp, type Sess } from './lib/engine'
+import { assembleSkip, compactHook, log, maybeCleanup, newSess, onIdle, prepare, setUp, type Sess } from './lib/engine'
 
 const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
 
@@ -38,18 +38,33 @@ export const register: Register = (on, options) => {
     return r
   })
 
-  // If the hook throws or runs out of time, Claude Code's own result is used as it is; the log
-  // line is written afterwards, off the hook's clock.
+  // If the hook throws or runs out of time, Claude Code's own result is used as it is. In skip mode
+  // after the tail step, that result covers the tail only, so the history built before it goes in
+  // front. The log line is written afterwards, off the hook's clock.
   on('session.compact', ($, e, next) => compactHook($, e, next, s))
-    .catch(($, e, next) => {
+    .catch(async ($, e, next) => {
       const why = next.error
+      const reason = why.kind === 'timeout' ? 'hook-timeout' : 'hook-error'
+      const pending = s.pendingSkip
+      s.pendingSkip = undefined
       $.clock.after(0, () => {
         void (async () => {
           await setUp($, s).catch(() => undefined)
-          await log($, s, { event: 'fallback', trigger: e.trigger, reason: why.kind === 'timeout' ? 'hook-timeout' : 'hook-error', error: why.message ?? null })
+          await log($, s, { event: 'fallback', trigger: e.trigger, reason, error: why.message ?? null, ...(pending ? { mode: 'skip', stage: 'catch' } : {}) })
         })()
       })
-      $.ui.toast(`Compaction: kept Claude Code's own summary (${why.kind === 'timeout' ? 'hook-timeout' : 'hook-error'}); details in the plugin log`)
+      if (next.called && pending !== undefined) {
+        const tailOnly = await next(e)
+        if (tailOnly.skip === undefined) {
+          try {
+            return assembleSkip(pending, tailOnly)
+          } catch {
+            return tailOnly
+          }
+        }
+        return tailOnly
+      }
+      $.ui.toast(`Compaction: kept Claude Code's own summary (${reason}); details in the plugin log`)
       return next(e)
     })
 

@@ -1,6 +1,6 @@
 {
   "name": "better-compaction",
   "owner": { "name": "August-B-F" },
-  "description": "Better compaction for Claude Code: a rebuilt, tiered history of the whole session instead of one short summary.",
+  "description": "Changes what Claude keeps when it auto-compacts. Recent chat stays word for word, older stuff gets squeezed more the older it is.",
   "plugins": [{ "name": "better-compaction", "source": "./" }]
 }

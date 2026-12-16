@@ -15,6 +15,11 @@ export type Config = {
   prepareFromPercent: number
   /** How long a compaction may wait for missing summaries before using stand-ins. */
   compactWaitSeconds: number
+  /**
+   * Skip Claude Code's own full summary: it only runs over the newest messages (for what it re-adds
+   * after a compaction), and in full only when better-compaction fails.
+   */
+  skipBuiltinSummary: boolean
   bashTrim: boolean
   bashTrimChars: number
   cacheDir: string
@@ -43,6 +48,7 @@ export const DEFAULTS: Config = {
   prepareInBackground: true,
   prepareFromPercent: 50,
   compactWaitSeconds: 120,
+  skipBuiltinSummary: false,
   bashTrim: true,
   bashTrimChars: 10000,
   cacheDir: '',
@@ -79,6 +85,7 @@ export function readConfig(options: Readonly<Record<string, unknown>> | undefine
     prepareInBackground: bool(o.prepareInBackground, DEFAULTS.prepareInBackground),
     prepareFromPercent: num(o.prepareFromPercent, DEFAULTS.prepareFromPercent, 0, 100),
     compactWaitSeconds: num(o.compactWaitSeconds, DEFAULTS.compactWaitSeconds, 10, 600),
+    skipBuiltinSummary: bool(o.skipBuiltinSummary, DEFAULTS.skipBuiltinSummary),
     bashTrim: bool(o.bashTrim, DEFAULTS.bashTrim),
     bashTrimChars: Math.round(num(o.bashTrimChars, DEFAULTS.bashTrimChars, 2000, 1000000)),
     cacheDir: typeof o.cacheDir === 'string' ? o.cacheDir.trim() : '',

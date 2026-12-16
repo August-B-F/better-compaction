@@ -14,6 +14,8 @@ What it checks
      hangs past its time budget (`timeout`).
   5. A resumed session reuses the cached summaries.
   6. A real auto-compaction (Claude Code's own trigger at its threshold) gets the rebuilt history.
+  7. With skipBuiltinSummary on: compactions run Claude Code over the newest messages only (timed),
+     re-adds survive, and forced failures before and after that step end in a working compaction.
 
 Isolation
   Everything runs in a work folder you name, with its own CLAUDE_CONFIG_DIR inside it, so your own
@@ -385,6 +387,63 @@ def run_auto(args) -> dict:
     }
 
 
+def run_skip(args) -> dict:
+    """skipBuiltinSummary on: two compactions with timings, then forced failures at each stage."""
+    print('\n== skip the built-in summary ==', flush=True)
+    opts = {'budgetTokens': 15000, 'naturalBreak': False, 'skipBuiltinSummary': True, 'summarizer': args.summarizer}
+    s = Session(args.claude, args.work, 'skip', opts)
+    res: dict = {'compactions': []}
+    s.turn(fact_msg(1, **BIG))
+    s.turn('/marker-skill')
+    for i in (2, 3, 4):
+        s.turn(fact_msg(i, **BIG))
+    t = time.time()
+    b = s.compact()
+    res['compactions'].append({**(boundary_info(b) or {}), 'wall_s': round(time.time() - t, 1)})
+    for i in (5, 6, 7):
+        s.turn(fact_msg(i, **BIG))
+    t = time.time()
+    b = s.compact()
+    res['compactions'].append({**(boundary_info(b) or {}), 'wall_s': round(time.time() - t, 1)})
+    quiz = s.turn('Answer from your context only, no tools. 1) For each of Fact 1 to Fact 7, give the value. '
+                  '2) Quote every line in your context that starts with MARKER.')
+    s.close()
+    ans = str(quiz.get('result') if quiz else '')
+    rows = s.transcript()
+    log = s.plugin_log()
+    res.update({
+        'facts_recalled': sum(FACTS[i][1].lower() in ans.lower() for i in range(1, 8)),
+        'marker_sessionstart': 'MARKER-SESSIONSTART-COMPACT' in ans,
+        'marker_skill': 'MARKER-SKILL-BODY' in ans,
+        'history_message_starts': [h[:30] for h in history_message(rows)],
+        'readds_after_last_boundary': readds(rows),
+        'plugin_compactions': [{k: r.get(k) for k in ('mode', 'trigger', 'ms', 'coreMs', 'tailMessages', 'estTotalTokens', 'tiers')} for r in log if r.get('event') == 'compact'],
+        'plugin_errors': [r for r in log if r.get('event') == 'fallback'],
+    })
+    res['fallback'] = {}
+    for step in ('layout', 'throw-after-core', 'timeout'):
+        print(f'\n== skip mode, forced failure: {step} ==', flush=True)
+        f = Session(args.claude, args.work, f'skip-fail-{step}', {**opts, 'debugForceFallback': step})
+        for i in (1, 2, 3):
+            f.turn(fact_msg(i))
+        t = time.time()
+        b = f.compact()
+        took = round(time.time() - t, 1)
+        after = f.turn('Answer from your context only, no tools: what are Fact 1, Fact 2 and Fact 3?')
+        f.close()
+        starts = history_message(f.transcript())
+        ans = str(after.get('result') if after else '')
+        res['fallback'][step] = {
+            'compacted': bool(b),
+            'wall_s': took,
+            'history_message_start': (starts[-1] if starts else '')[:40],
+            'session_continued': bool(after),
+            'facts_after': sum(FACTS[i][1].lower() in ans.lower() for i in (1, 2, 3)),
+            'plugin_log_events': [r.get('event') + ':' + str(r.get('stage') or r.get('mode') or '') + ':' + str(r.get('reason') or '') for r in f.plugin_log()],
+        }
+    return res
+
+
 def run_resume(args, main: dict) -> dict:
     print('\n== resume: cached summaries reused ==', flush=True)
     opts = {'budgetTokens': 15000, 'naturalBreak': False, 'prepareInBackground': False, 'summarizer': args.summarizer}
@@ -402,10 +461,10 @@ def main():
     ap.add_argument('--claude', required=True, help='path to the claude executable')
     ap.add_argument('--work', required=True, help='scratch folder (an isolated CLAUDE_CONFIG_DIR is made inside)')
     ap.add_argument('--summarizer', default='sonnet', choices=['sonnet', 'haiku', 'script'])
-    ap.add_argument('--only', choices=['main', 'fallback', 'resume', 'auto'], action='append')
+    ap.add_argument('--only', choices=['main', 'fallback', 'resume', 'auto', 'skip'], action='append')
     args = ap.parse_args()
     os.makedirs(args.work, exist_ok=True)
-    only = set(args.only or ['main', 'fallback', 'resume', 'auto'])
+    only = set(args.only or ['main', 'fallback', 'resume', 'auto', 'skip'])
     out: dict = {}
     summary_path = os.path.join(args.work, 'integration_summary.json')
     if os.path.exists(summary_path):
@@ -422,6 +481,9 @@ def main():
     if 'auto' in only:
         out['auto'] = run_auto(args)
         json.dump(out, open(summary_path, 'w', encoding='utf-8'), indent=1)
+    if 'skip' in only:
+        out['skip'] = run_skip(args)
+        json.dump(out, open(summary_path, 'w', encoding='utf-8'), indent=1)
     m = out.get('main', {})
     print('\n== summary ==')
     print(json.dumps({k: m.get(k) for k in ('natural_break_fired', 'compactions', 'context_before_1', 'context_after_1', 'context_after_2',
@@ -429,7 +491,7 @@ def main():
                                             'secrets', 'bash_trimmed_in_transcript', 'bash_reply_has_last_line', 'readds_after_last_boundary',
                                             'history_message_starts', 'plugin_errors', 'cache_files', 'cache_bytes',
                                             'tiers_per_compaction')}, indent=1))
-    for k in ('fallback', 'resume', 'auto'):
+    for k in ('fallback', 'resume', 'auto', 'skip'):
         if k in out:
             print(k, json.dumps(out[k], indent=1))
     print(f'\nfull results: {summary_path}')

@@ -1,5 +1,5 @@
-variant,label,total_usd,extra_usd,extra_pct,extra_context_usd,tier_summaries_usd,compactions_per_stretch,room_vs_builtin
-builtin,Built-in compaction,10.85,0.00,0.0,0.00,0.00,1.000,1.000
-sonnet,Sonnet summaries (default),12.20,1.35,12.5,0.58,0.77,1.090,0.918
-haiku,Haiku summaries,11.47,0.62,5.7,0.58,0.04,1.090,0.918
-script,Script summaries (no model call),11.43,0.58,5.4,0.58,0.00,1.090,0.918
+variant,label,builtin_usd,extra_usd,extra_pct,recall_pct,compactions_per_stretch
+sonnet,Default (Sonnet summaries),10.85,1.21,11.1,77.5,1.067
+sonnet-skip,"Default, built-in summary skipped",10.85,0.96,8.9,77.5,1.067
+haiku,Haiku summaries,10.85,0.53,4.9,75.3,1.067
+script,Script summaries (no model),10.85,0.44,4.0,71.6,1.067

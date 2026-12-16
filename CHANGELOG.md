@@ -4,11 +4,13 @@
 
 First version.
 
-- Replaces what a compaction leaves behind with a history rebuilt from the whole session: the newest blocks as a cleaned log, older ones as light, heavy and one-line summaries, all within 45k tokens. Same layout as the benchmark winner (B45).
+- Replaces what a compaction leaves behind with a history rebuilt from the whole session. The newest blocks stay word for word, older ones get light, heavy and one-line summaries, all within 45k tokens.
 - Summaries by Sonnet (default), Haiku, or a script with no model call. Written in the background and cached on disk by block, so resumed sessions reuse them.
 - Compacts at a natural break when the session is idle and past 90% of the auto-compact point.
 - Falls back to Claude Code's own result on any error, timeout or size overrun, and logs why.
+- `skipBuiltinSummary` setting, off by default. When on, Claude Code's own step only runs over the newest messages, so compaction takes seconds. The full built-in compaction still runs if better-compaction fails.
 - Trims long Bash output (start, error lines, end) and saves the full output to a file.
+- Reads big transcripts fast enough for the hook time limit, about 3 s per 50 MB, and only the new lines after that.
 - Deletes cached files not used for 30 days.
 
-Changes from the benchmark setup: size estimates use 2.4 characters per token (the benchmark fitted 2.6), summaries run with thinking on at medium effort through Claude Code's own model call, blocks whose summary keeps failing get plain stand-ins, and the history tells Claude where the full transcript is.
+Size estimates use 2.4 characters per token, summaries run with thinking on at medium effort through Claude Code's own model call, blocks whose summary keeps failing get plain stand-ins, and the history tells Claude where the full transcript is.

@@ -209,3 +209,78 @@ describe('falling back to the built-in result', () => {
     expect(r.messages?.[0]?.text).toContain('Request 1 with a non-ASCII word: smörgåsbord')
   })
 })
+
+describe('skipping the built-in summary', () => {
+  const SKIP = { ...OPTS, skipBuiltinSummary: true }
+  type Call = { n: number; instructions: string | undefined }
+  const recordCore = (on: Parameters<typeof world>[0], calls: Call[]) =>
+    on('session.compact', (_, e) => {
+      calls.push({ n: e.messages.length, instructions: e.instructions })
+      return coreLike(1)(e)
+    })
+
+  test('core runs over the tail only; the result is the history, the tail and what core kept', { options: SKIP }, async ($, on) => {
+    const tb = longSession(30)
+    const w = world(on, { files: { [TPATH]: tb.jsonl() } })
+    const calls: Call[] = []
+    recordCore(on, calls)
+    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    if (r.skip !== undefined) throw new Error(r.skip)
+    expect(calls.length).toBe(1)
+    const tailN = calls[0]?.n ?? 0
+    expect(tailN > 0 && tailN < tb.messages.length).toBe(true)
+    expect(calls[0]?.instructions).toContain('thrown away')
+    const first = r.messages[0] as SessionMessage
+    expect(first.text.startsWith(MARKER + '\n')).toBe(true)
+    expect(r.messages.some(m => m.text.includes('CORE SUMMARY'))).toBe(false)
+    // The whole tail, word for word and in order, with its handles.
+    expect(r.messages.slice(1).map(m => m.handle)).toEqual(tb.messages.slice(-tailN).map(m => m.handle))
+    expect(r.messages[1]?.role).toBe('assistant')
+    expect(logRows(w.files).find(x => x.event === 'compact')?.mode).toBe('skip')
+  })
+
+  test('a failure before the tail step: the full built-in compaction runs', { options: { ...SKIP, debugForceFallback: 'layout' } }, async ($, on) => {
+    const tb = longSession(30)
+    const w = world(on, { files: { [TPATH]: tb.jsonl() } })
+    const calls: Call[] = []
+    recordCore(on, calls)
+    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    expect(calls.map(c => c.n)).toEqual([tb.messages.length])
+    expect(r.messages?.[0]?.text).toContain('CORE SUMMARY')
+    expect(logRows(w.files).find(x => x.event === 'fallback')?.stage).toBe('before-tail')
+  })
+
+  test('a failure after the tail step: the full built-in compaction runs after all', { options: { ...SKIP, debugForceFallback: 'throw-after-core' } }, async ($, on) => {
+    const tb = longSession(30)
+    const w = world(on, { files: { [TPATH]: tb.jsonl() } })
+    const calls: Call[] = []
+    recordCore(on, calls)
+    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    expect(calls.length).toBe(2)
+    expect(calls[1]?.n).toBe(tb.messages.length)
+    expect(calls[1]?.instructions).toBe(undefined)
+    expect(r.messages?.[0]?.text).toContain('CORE SUMMARY')
+    expect(logRows(w.files).find(x => x.event === 'fallback')?.stage).toBe('after-tail')
+  })
+
+  test('the hook outrunning its budget after the tail step: the .catch puts the history in front', { options: { ...SKIP, debugForceFallback: 'timeout' }, timeoutMs: 90000 }, async ($, on) => {
+    const tb = longSession(30)
+    world(on, { files: { [TPATH]: tb.jsonl() } })
+    const calls: Call[] = []
+    recordCore(on, calls)
+    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    expect(calls.length).toBe(1)
+    expect(r.messages?.[0]?.text.startsWith(MARKER)).toBe(true)
+    expect(r.messages?.some(m => m.text.includes('CORE SUMMARY'))).toBe(false)
+  })
+
+  test('precompute is skipped (there is nothing of core to keep)', { options: SKIP }, async ($, on) => {
+    const tb = longSession(5)
+    world(on, { files: { [TPATH]: tb.jsonl() } })
+    const calls: Call[] = []
+    recordCore(on, calls)
+    const r = await $.session.compact({ trigger: 'precompute', messages: tb.messages })
+    expect(typeof r.skip).toBe('string')
+    expect(calls.length).toBe(0)
+  })
+})
