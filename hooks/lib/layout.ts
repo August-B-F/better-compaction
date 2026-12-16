@@ -1,0 +1,173 @@
+// The B45 layout (round-2 eval: layouts.layout_budget). Blocks are tiered by age, where age is the
+// cleaned (S4) size of everything newer: S4 for age < a, light < 2a, heavy < 4a, one-line beyond.
+// The largest a whose rendered layout fits the budget wins (binary search over block boundaries).
+// If even all one-line summaries are too big, the oldest blocks are dropped.
+
+export type Tier = 'S4' | 'light' | 'heavy' | 'line'
+
+export const TIER_LABEL: Record<Tier, string> = {
+  S4: 'cleaned log: user and assistant text verbatim, tool output as stubs',
+  light: 'summary',
+  heavy: 'short summary',
+  line: 'one-line summary',
+}
+
+export const HDR_TIERS =
+  'This session so far, oldest first, in blocks (one per user request). Older blocks are compressed ' +
+  'harder: one-line summaries for the oldest, short summaries, fuller summaries, then the newest part as a ' +
+  'cleaned log (every user and assistant message verbatim, tool calls on one line, tool output as stubs).'
+
+export type LayoutBlock = {
+  /** Stretch index, oldest = 0. */
+  stretch: number
+  s4: string
+  /** User messages verbatim, put in front of the heavy and one-line text. */
+  uv: string
+  light?: string
+  heavy?: string
+  line?: string
+  /** Character-count guesses for summaries not written yet (first pass only). */
+  guess?: { light: number; heavy: number; line: number }
+}
+
+export type Assignment = (Tier | null)[]
+
+export function estTok(chars: number, cpt: number): number {
+  return Math.floor(chars / cpt)
+}
+
+/** Rough sizes of the summaries a block will get, used before they exist. */
+export function guessSizes(rawLen: number): { light: number; heavy: number; line: number } {
+  return { light: Math.min(3200, Math.max(300, Math.round(rawLen * 0.1))), heavy: 420, line: 170 }
+}
+
+/** Text of a block in a tier, or undefined when that summary is missing. */
+export function tierText(b: LayoutBlock, t: Tier): string | undefined {
+  if (t === 'S4') return b.s4
+  const s = b[t]
+  if (s === undefined) return undefined
+  if ((t === 'heavy' || t === 'line') && b.uv) return b.uv + '\n' + s
+  return s
+}
+
+function tierLen(b: LayoutBlock, t: Tier): number {
+  const s = tierText(b, t)
+  if (s !== undefined) return s.length
+  const g = b.guess?.[t as 'light' | 'heavy' | 'line'] ?? 0
+  return (t === 'heavy' || t === 'line') && b.uv ? b.uv.length + 1 + g : g
+}
+
+export function assignByAge(blocks: readonly LayoutBlock[], a: number, cpt: number): Assignment {
+  const out: Assignment = new Array(blocks.length).fill(null)
+  let age = 0
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const b = blocks[i] as LayoutBlock
+    out[i] = age < a ? 'S4' : age < 2 * a ? 'light' : age < 4 * a ? 'heavy' : 'line'
+    age += estTok(b.s4.length, cpt)
+  }
+  return out
+}
+
+function stretchHeader(si: number, current: number): string {
+  const ago = current - si
+  return `\n##### Stretch ${si + 1} of the session (${ago === 0 ? 'the newest stretch' : `compacted ${ago} time(s) before the newest stretch`}) #####`
+}
+
+function blockHeader(n: number, t: Tier): string {
+  return `--- Block ${n} (${TIER_LABEL[t]}) ---\n`
+}
+
+/**
+ * The layout's parts in order (stretch headers and blocks). `current` is the stretch being compacted;
+ * stretch headers appear only when the history spans more than one stretch.
+ */
+function forEachPart(blocks: readonly LayoutBlock[], assign: Assignment, fn: (kind: 'stretch' | 'block', i: number, n: number) => void): void {
+  const multi = new Set(blocks.map(b => b.stretch)).size > 1
+  let lastStretch = -1
+  let n = 0
+  blocks.forEach((b, i) => {
+    if (multi && b.stretch !== lastStretch) {
+      lastStretch = b.stretch
+      fn('stretch', i, n)
+    }
+    if (assign[i] === null || assign[i] === undefined) return
+    n++
+    fn('block', i, n)
+  })
+}
+
+/** Length in characters of the rendered layout, with guesses standing in for missing summaries. */
+export function layoutLength(blocks: readonly LayoutBlock[], assign: Assignment, current: number, header: string): number {
+  let len = header.length
+  let parts = 0
+  forEachPart(blocks, assign, (kind, i, n) => {
+    const b = blocks[i] as LayoutBlock
+    if (kind === 'stretch') len += stretchHeader(b.stretch, current).length
+    else len += blockHeader(n, assign[i] as Tier).length + tierLen(b, assign[i] as Tier)
+    parts++
+  })
+  return len + 2 + Math.max(0, parts - 1) * 2
+}
+
+export function renderLayout(blocks: readonly LayoutBlock[], assign: Assignment, current: number, header: string): string {
+  const parts: string[] = []
+  forEachPart(blocks, assign, (kind, i, n) => {
+    const b = blocks[i] as LayoutBlock
+    if (kind === 'stretch') parts.push(stretchHeader(b.stretch, current))
+    else {
+      const t = assign[i] as Tier
+      const s = tierText(b, t)
+      if (s === undefined) throw new Error(`missing ${t} summary for block ${i}`)
+      parts.push(blockHeader(n, t) + s)
+    }
+  })
+  return header + '\n\n' + parts.join('\n\n')
+}
+
+export type Fit = { assign: Assignment; a: number; tokens: number; dropped: number }
+
+/** Largest age boundary a with the rendered layout within budgetTokens (layouts.layout_budget). */
+export function fitLayout(blocks: readonly LayoutBlock[], budgetTokens: number, cpt: number, current: number, header = HDR_TIERS): Fit {
+  const cands = [0]
+  let age = 0
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    age += estTok((blocks[i] as LayoutBlock).s4.length, cpt)
+    cands.push(age)
+  }
+  let best: Fit | undefined
+  let lo = 0
+  let hi = cands.length - 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    const a = (cands[mid] as number) + 0.5
+    const asg = assignByAge(blocks, a, cpt)
+    const size = estTok(layoutLength(blocks, asg, current, header), cpt)
+    if (size <= budgetTokens) {
+      best = { assign: asg, a, tokens: size, dropped: 0 }
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  if (best !== undefined) return best
+  // Even all one-line is too big: drop the fewest oldest blocks that makes it fit (size falls as
+  // more are dropped, so a binary search finds the same count as dropping one at a time).
+  const all = assignByAge(blocks, 0, cpt)
+  const dropFirst = (k: number): Assignment => all.map((t, i) => (i < k ? null : t))
+  const fits = (k: number): boolean => estTok(layoutLength(blocks, dropFirst(k), current, header), cpt) <= budgetTokens
+  let l = 0
+  let h = blocks.length
+  while (l < h) {
+    const m = (l + h) >> 1
+    if (fits(m)) h = m
+    else l = m + 1
+  }
+  const asg = dropFirst(l)
+  return { assign: asg, a: 0, tokens: estTok(layoutLength(blocks, asg, current, header), cpt), dropped: l }
+}
+
+export function tierCounts(assign: Assignment): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const t of assign) out[t ?? 'dropped'] = (out[t ?? 'dropped'] ?? 0) + 1
+  return out
+}

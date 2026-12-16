@@ -1,0 +1,5 @@
+# written by Claude Code when it loads the plugin
+.claude-plugin/types/
+node_modules/
+__pycache__/
+*.log

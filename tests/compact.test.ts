@@ -1,0 +1,211 @@
+import { describe, expect, test } from 'claude-code/testing'
+import type { SessionMessage } from 'claude-code'
+import { MARKER } from '../hooks/lib/transcript'
+import { cacheGet, newCache } from '../hooks/lib/cache'
+import { coreLike, DATA, longSession, TPATH, TranscriptBuilder, world } from './fixtures'
+
+const OPTS = { budgetTokens: 15000 }
+
+function logRows(files: Map<string, string>): Record<string, unknown>[] {
+  const t = files.get(`${DATA}/logs/sess-1.jsonl`) ?? ''
+  return t.split('\n').filter(Boolean).map(l => JSON.parse(l) as Record<string, unknown>)
+}
+
+describe('compaction', () => {
+  test('core summary is replaced by the rebuilt history; kept messages stay with their handles', { options: OPTS }, async ($, on) => {
+    const tb = longSession(30)
+    const w = world(on, { files: { [TPATH]: tb.jsonl() } })
+    on('session.compact', (_, e) => coreLike(2)(e))
+    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    if (r.skip !== undefined) throw new Error(r.skip)
+    const first = r.messages[0] as SessionMessage
+    expect(first.handle).toBe(undefined)
+    expect(first.text.startsWith(MARKER + '\n')).toBe(true)
+    expect(first.text).toContain('=== EARLIER IN THIS SESSION (compacted) ===')
+    expect(first.text).toContain('(summary) ---\nLIGHT summary of block')
+    expect(first.text).toContain('(cleaned log: user and assistant text verbatim, tool output as stubs) ---')
+    expect(first.text).toContain(`read the full transcript at: ${TPATH}`)
+    expect(first.text).not.toContain('CORE SUMMARY')
+    // Request 1 is old: one-line or short, with the user's words kept.
+    expect(first.text).toContain('USER (verbatim): Request 1: please handle item 1.')
+    expect(r.messages.slice(1).map(m => m.handle)).toEqual(tb.messages.slice(-2).map(m => m.handle))
+    expect(r.messages.length).toBe(3)
+    // The newest request before the kept messages is in the cleaned log, word for word.
+    expect(first.text).toContain('Request 30: please handle item 30.')
+    expect(Math.floor(first.text.length / 2.4) < 15000).toBe(true)
+    expect(w.prompts.length > 0).toBe(true)
+    expect(w.prompts.every(p => p.model === 'claude-sonnet-5-5')).toBe(true)
+    const log = logRows(w.files).find(x => x.event === 'compact')
+    expect(log?.cutBy).toBe('handle')
+    expect([...w.files.keys()].some(k => k.startsWith(`${DATA}/summaries/`))).toBe(true)
+  })
+
+  test('summaries are reused at the next compaction', { options: OPTS }, async ($, on) => {
+    const tb = longSession(30)
+    const w = world(on, { files: { [TPATH]: tb.jsonl() } })
+    on('session.compact', (_, e) => coreLike(2)(e))
+    await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const n = w.prompts.length
+    const r = await $.session.compact({ trigger: 'manual', messages: tb.messages })
+    expect(w.prompts.length).toBe(n)
+    expect(r.messages?.[0]?.text.startsWith(MARKER)).toBe(true)
+  })
+
+  test('a cached summary is read back from disk', async () => {
+    const rec = { v: 1, by: 'sonnet', light: 'L', heavy: 'H', line: 'N', t: 5 }
+    const fake = {
+      fs: {
+        list: async (p: string) => (p === `${DATA}/summaries/ab` ? [{ name: 'abcdef.json', kind: 'file' }] : []),
+        read: async (p: string) => (p === `${DATA}/summaries/ab/abcdef.json` ? JSON.stringify(rec) : ''),
+      },
+    }
+    expect(await cacheGet(fake as never, newCache(DATA), 'abcdef', 10)).toEqual(rec)
+    expect(await cacheGet(fake as never, newCache(DATA), 'abzzzz', 10)).toBe(undefined)
+  })
+
+  test('script mode makes no model call', { options: { ...OPTS, summarizer: 'script' } }, async ($, on) => {
+    const tb = longSession(30)
+    const w = world(on, { files: { [TPATH]: tb.jsonl() } })
+    on('session.compact', (_, e) => coreLike(2)(e))
+    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    expect(w.prompts.length).toBe(0)
+    const text = r.messages?.[0]?.text ?? ''
+    expect(text.startsWith(MARKER)).toBe(true)
+    expect(text).toContain('[tools used: Bash')
+  })
+
+  test('earlier compactions show as older stretches', { options: OPTS }, async ($, on) => {
+    const tb = longSession(12)
+    const kept = tb.messages.slice(-2).map(m => m.handle as string)
+    tb.boundary(`${MARKER}\nan earlier rebuilt history`)
+    tb.copyKept(kept)
+    for (let i = 13; i <= 30; i++) tb.turn(i, `Request ${i}: second stretch item ${i}. ` + 'more '.repeat(360), `Done ${i}.`)
+    const w = world(on, { files: { [TPATH]: tb.jsonl() } })
+    on('session.compact', (_, e) => coreLike(2)(e))
+    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const text = r.messages?.[0]?.text ?? ''
+    expect(text).toContain('##### Stretch 1 of the session (compacted 1 time(s) before the newest stretch) #####')
+    expect(text).toContain('##### Stretch 2 of the session (the newest stretch) #####')
+    expect(text).not.toContain('an earlier rebuilt history')
+    expect(logRows(w.files).find(x => x.event === 'compact')?.stretches).toBe(2)
+  })
+})
+
+describe('falling back to the built-in result', () => {
+  const expectCore = (r: { messages?: readonly SessionMessage[] }): void => {
+    expect(r.messages?.[0]?.handle).toBe('core-summary')
+    expect(r.messages?.[0]?.text).toContain('CORE SUMMARY')
+  }
+
+  for (const step of ['prepare', 'layout', 'overrun'] as const) {
+    test(`forced failure at ${step}`, { options: { ...OPTS, debugForceFallback: step } }, async ($, on) => {
+      const tb = longSession(30)
+      const w = world(on, { files: { [TPATH]: tb.jsonl() } })
+      on('session.compact', (_, e) => coreLike(2)(e))
+      const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+      expectCore(r)
+      expect(r.messages?.length).toBe(3)
+      expect(logRows(w.files).find(x => x.event === 'fallback')?.reason).toBe(step === 'overrun' ? 'overrun' : `forced-${step}`)
+    })
+  }
+
+  test('a throw after core ran: the .catch replays core', { options: { ...OPTS, debugForceFallback: 'throw-after-core' } }, async ($, on) => {
+    const tb = longSession(5)
+    const w = world(on, { files: { [TPATH]: tb.jsonl() } })
+    let calls = 0
+    on('session.compact', (_, e) => {
+      calls++
+      return coreLike(2)(e)
+    })
+    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    expectCore(r)
+    expect(calls).toBe(1)
+    await w.clock?.advance(10)
+    expect(logRows(w.files).find(x => x.event === 'fallback')?.reason).toBe('hook-error')
+  })
+
+  test('the hook outrunning its budget: core result', { options: { ...OPTS, debugForceFallback: 'timeout' }, timeoutMs: 90000 }, async ($, on) => {
+    const tb = longSession(5)
+    world(on, { files: { [TPATH]: tb.jsonl() } })
+    on('session.compact', (_, e) => coreLike(2)(e))
+    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    expectCore(r)
+  })
+
+  test('core returned more than one new message', { options: OPTS }, async ($, on) => {
+    const tb = longSession(10)
+    const w = world(on, { files: { [TPATH]: tb.jsonl() } })
+    on('session.compact', (_, e) => {
+      const c = coreLike(2)(e)
+      return { ...c, messages: [...c.messages, { role: 'user' as const, text: 'extra', toolUses: [], handle: 'core-extra' }] }
+    })
+    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    expectCore(r)
+    expect(logRows(w.files).find(x => x.event === 'fallback')?.reason).toBe('unexpected-core-shape')
+  })
+
+  test('core kept no messages', { options: OPTS }, async ($, on) => {
+    const tb = longSession(10)
+    const w = world(on, { files: { [TPATH]: tb.jsonl() } })
+    on('session.compact', (_, e) => coreLike(0)(e))
+    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    expect(r.messages?.length).toBe(1)
+    expect(logRows(w.files).find(x => x.event === 'fallback')?.reason).toBe('no-kept-messages')
+  })
+
+  test('kept messages not found in the transcript', { options: OPTS }, async ($, on) => {
+    const tb = longSession(10)
+    const ghost: SessionMessage = { role: 'user', text: 'a message the transcript does not have', toolUses: [], handle: 'ghost' }
+    const w = world(on, { files: { [TPATH]: tb.jsonl() } })
+    on('session.compact', (_, e) => coreLike(1)(e))
+    const r = await $.session.compact({ trigger: 'auto', messages: [...tb.messages, ghost] })
+    expectCore(r)
+    expect(logRows(w.files).find(x => x.event === 'fallback')?.reason).toBe('cut-not-found')
+  })
+
+  test('kept messages too big for the budget', { options: OPTS }, async ($, on) => {
+    const tb = longSession(10)
+    tb.user('huge paste ' + 'p'.repeat(40000))
+    const w = world(on, { files: { [TPATH]: tb.jsonl() } })
+    on('session.compact', (_, e) => coreLike(1)(e))
+    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    expectCore(r)
+    expect(logRows(w.files).find(x => x.event === 'fallback')?.reason).toBe('tail-too-big')
+  })
+
+  test('model errors: stand-ins, still a rebuilt history', { options: OPTS }, async ($, on) => {
+    const tb = longSession(30)
+    const w = world(on, { files: { [TPATH]: tb.jsonl() }, model: () => undefined })
+    on('session.compact', (_, e) => coreLike(2)(e))
+    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    expect(r.messages?.[0]?.text.startsWith(MARKER)).toBe(true)
+    const log = logRows(w.files).find(x => x.event === 'compact')
+    expect((log?.standInsUsed as number) > 0).toBe(true)
+  })
+
+  test('precompute, a subagent and a skipped compaction pass through untouched', async ($, on) => {
+    const tb = longSession(10)
+    const w = world(on, { files: { [TPATH]: tb.jsonl() } })
+    on('session.compact', (_, e) => (e.trigger === 'manual' ? { skip: 'vetoed' } : coreLike(2)(e)))
+    expectCore(await $.session.compact({ trigger: 'precompute', messages: tb.messages }))
+    expectCore(await $.session.compact({ trigger: 'auto', agentId: 'agent-1', messages: tb.messages }))
+    expect((await $.session.compact({ trigger: 'manual', messages: tb.messages })).skip).toBe('vetoed')
+    expect(w.prompts.length).toBe(0)
+  })
+
+  test('turned off: core result', { options: { enabled: false } }, async ($, on) => {
+    const tb = longSession(10)
+    world(on, { files: { [TPATH]: tb.jsonl() } })
+    on('session.compact', (_, e) => coreLike(2)(e))
+    expectCore(await $.session.compact({ trigger: 'auto', messages: tb.messages }))
+  })
+
+  test('non-ASCII text survives the byte reads', { options: OPTS }, async ($, on) => {
+    const tb = new TranscriptBuilder()
+    for (let i = 1; i <= 6; i++) tb.turn(i, `Request ${i} with a non-ASCII word: smörgåsbord ${'ö'.repeat(3000)}`, `Done ${i}.`)
+    world(on, { files: { [TPATH]: tb.jsonl() } })
+    on('session.compact', (_, e) => coreLike(2)(e))
+    const r = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    expect(r.messages?.[0]?.text).toContain('Request 1 with a non-ASCII word: smörgåsbord')
+  })
+})

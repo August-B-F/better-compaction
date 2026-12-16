@@ -1,0 +1,92 @@
+import { describe, expect, test } from 'claude-code/testing'
+import { assistantEvent, toolResultEvent, toolUseEvent, userEvent } from '../hooks/lib/transcript'
+import { batches, cutAtSentence, HEAVY_SYS, keyTokens, LIGHT_SYS, scriptTiers, splitMarked, summarizeWithModel, type CompleteFn } from '../hooks/lib/summaries'
+import { defaultModel } from './fixtures'
+
+describe('model answers', () => {
+  test("'=== BLOCK n ===' sections are parsed; a merged 'n-m' section is given to each", () => {
+    const m = splitMarked('=== BLOCK 1 ===\nfirst\n\n=== BLOCK 2-3 ===\nshared\n=== BLOCK 4 ===\nlast')
+    expect([...m.entries()]).toEqual([[1, 'first'], [2, 'shared'], [3, 'shared'], [4, 'last']])
+  })
+
+  test('batches keep order and stay under the limit', () => {
+    expect(batches([30, 30, 30, 100, 10], 60)).toEqual([[0, 1], [2], [3], [4]])
+  })
+
+  test('light in batches, a dropped block retried alone, then heavy and line from the light text', async () => {
+    const items = [0, 1, 2].map(i => ({ id: `k${i}`, raw: `raw block ${i} ` + 'r'.repeat(100), s4: `s4 ${i}` }))
+    const calls: { system: string; prompt: string }[] = []
+    const complete: CompleteFn = async req => {
+      calls.push(req)
+      // The first light answer leaves block 2 out.
+      if (req.system === LIGHT_SYS && calls.length === 1) return { text: '=== BLOCK 1 ===\nL0\n\n=== BLOCK 3 ===\nL2', usage: { input_tokens: 10, output_tokens: 5 } }
+      return { text: defaultModel(req.system, req.prompt), usage: { input_tokens: 10, output_tokens: 5 } }
+    }
+    const out = await summarizeWithModel(items, complete)
+    expect(calls.filter(c => c.system === LIGHT_SYS).length).toBe(2)
+    expect(calls[1]?.prompt).toContain('raw block 1')
+    expect(out.done.get('k0')?.light).toBe('L0')
+    expect(out.done.get('k1')?.light).toBe('LIGHT summary of block 1.')
+    expect(out.done.get('k2')?.heavy).toBe('HEAVY summary of block 3.')
+    expect(calls.find(c => c.system === HEAVY_SYS)?.prompt).toContain('=== BLOCK 1 ===\nL0')
+    expect([...out.done.values()].every(t => t.standIn.length === 0)).toBe(true)
+    expect(out.stats.inputTokens).toBe(10 * calls.length)
+  })
+
+  test('a block whose light summary fails gets the stand-ins and no more calls', async () => {
+    let n = 0
+    const complete: CompleteFn = async () => {
+      n++
+      return { error: 'api-error' }
+    }
+    const out = await summarizeWithModel([{ id: 'k', raw: 'raw', s4: 'one two three four' }], complete)
+    expect(n).toBe(2)
+    const t = out.done.get('k')
+    expect(t?.light).toBe('one two three four')
+    expect(t?.standIn).toEqual(['light', 'heavy', 'line'])
+  })
+
+  test('nothing is started once time is up', async () => {
+    const out = await summarizeWithModel([{ id: 'k', raw: 'raw', s4: 's' }], async () => ({ text: 'x' }), { isExpired: () => true })
+    expect(out.done.size).toBe(0)
+    expect(out.undone).toEqual(['k'])
+  })
+})
+
+describe('script summaries (no model call)', () => {
+  const events = [
+    userEvent('a', 'Please fix the build. Keep tabs, never spaces.', 0, false),
+    assistantEvent('b', 'Looking at the build first.'),
+    toolUseEvent('b', 't1', 'Bash', { command: 'npm run build' }),
+    toolResultEvent('c', 't1', 'Bash', 'TypeError: cannot read x\n at src/app.ts:10', true, 0),
+    toolUseEvent('d', 't2', 'Edit', { file_path: 'src/app.ts', old_string: 'a', new_string: 'b' }),
+    toolUseEvent('d', 't3', 'Bash', { command: 'npm run build' }),
+    assistantEvent('e', 'Fixed it: src/app.ts read a field before it was set. The build now passes in 12 s. I also checked NODE_ENV and https://example.com/docs for the flag.'),
+  ]
+
+  test('light: user and assistant text verbatim, tools dropped, one tools line', () => {
+    const t = scriptTiers(events)
+    expect(t.light).toContain('### USER:\nPlease fix the build. Keep tabs, never spaces.')
+    expect(t.light).toContain('### ASSISTANT:\nLooking at the build first.')
+    expect(t.light).not.toContain('TypeError')
+    expect(t.light.endsWith('[tools used: Bash x2, Edit | touched: npm run build; src/app.ts]')).toBe(true)
+  })
+
+  test('heavy: last reply cut at a sentence boundary near 60 words, plus key tokens', () => {
+    const t = scriptTiers(events)
+    expect(t.heavy.startsWith('Fixed it: src/app.ts read a field before it was set. The build now passes in 12 s.')).toBe(true)
+    expect(t.heavy).toContain('Key: TypeError')
+    expect(t.heavy).toContain('NODE_ENV')
+  })
+
+  test('line: first sentence of the last reply, at most 25 words', () => {
+    expect(scriptTiers(events).line).toBe('Fixed it: src/app.ts read a field before it was set.')
+    const long = assistantEvent('x', Array.from({ length: 40 }, (_, i) => `w${i}`).join(' ') + '.')
+    expect(scriptTiers([long]).line.split(' ').length).toBe(26) // 25 words and ' ...'
+  })
+
+  test('helpers', () => {
+    expect(cutAtSentence('One two. Three four five. Six.', 4)).toBe('One two.')
+    expect(keyTokens('Error in /etc/app.conf after 30 s with RETRY_LIMIT set; see https://x.io/a.', 8)).toEqual(['https://x.io/a', '/etc/app.conf', 'RETRY_LIMIT', '30 s'])
+  })
+})

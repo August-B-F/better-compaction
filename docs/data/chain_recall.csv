@@ -1,0 +1,10 @@
+variant,label,after_compaction,first_stretch_recall_pct
+builtin,Built-in compaction,1,48
+builtin,Built-in compaction,2,18
+builtin,Built-in compaction,3,10
+better,better-compaction,1,84
+better,better-compaction,2,59
+better,better-compaction,3,49
+full,No compaction (full history),1,98
+full,No compaction (full history),2,96
+full,No compaction (full history),3,93

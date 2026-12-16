@@ -1,0 +1,10 @@
+variant,label,after_compaction,context_k_tokens
+builtin,Built-in compaction,1,11
+builtin,Built-in compaction,2,9
+builtin,Built-in compaction,3,10
+better,better-compaction,1,47
+better,better-compaction,2,48
+better,better-compaction,3,47
+cleanlog,Cleaned full log (no summaries),1,51
+cleanlog,Cleaned full log (no summaries),2,115
+cleanlog,Cleaned full log (no summaries),3,157

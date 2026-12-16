@@ -1,0 +1,26 @@
+{
+  "name": "better-compaction",
+  "version": "0.1.0",
+  "description": "Replaces what auto-compaction leaves behind with a rebuilt, tiered history of the whole session: newest part as a cleaned log, older parts as shorter and shorter summaries. Falls back to the built-in result on any error.",
+  "author": { "name": "August-B-F" },
+  "homepage": "https://github.com/August-B-F/better-compaction",
+  "repository": "https://github.com/August-B-F/better-compaction",
+  "license": "MIT",
+  "keywords": ["compaction", "context", "summaries"],
+  "userConfig": {
+    "enabled": { "type": "boolean", "title": "Enabled", "description": "Turn the rebuilt history on or off. Off: compaction is the built-in one.", "default": true },
+    "budgetTokens": { "type": "number", "title": "History budget (tokens)", "description": "Size of the rebuilt history plus the newest messages Claude Code keeps, in tokens. The benchmark used 45000.", "default": 45000 },
+    "summarizer": { "type": "string", "title": "Summary writer", "description": "Who writes the summaries of older blocks: sonnet (benchmarked), haiku (cheaper, not benchmarked) or script (no model call).", "default": "sonnet", "options": ["sonnet", "haiku", "script"] },
+    "charsPerToken": { "type": "number", "title": "Characters per token", "description": "Used to estimate sizes. 2.4 fits typical coding sessions.", "default": 2.4 },
+    "naturalBreak": { "type": "boolean", "title": "Compact at a natural break", "description": "When the session goes idle and the context is past the share below, compact then instead of mid-task.", "default": true },
+    "naturalBreakPercent": { "type": "number", "title": "Natural break at (% of auto-compact point)", "description": "Share of the auto-compact point at which an idle session is compacted.", "default": 90 },
+    "prepareInBackground": { "type": "boolean", "title": "Prepare summaries in the background", "description": "Write summaries of finished blocks while the session is idle or working, so compaction itself is quick.", "default": true },
+    "prepareFromPercent": { "type": "number", "title": "Start preparing at (% of auto-compact point)", "description": "Background summaries start once the context is past this share of the auto-compact point.", "default": 50 },
+    "compactWaitSeconds": { "type": "number", "title": "Max wait for summaries at compaction (seconds)", "description": "How long a compaction waits for missing summaries before using plain stand-ins for them.", "default": 120 },
+    "bashTrim": { "type": "boolean", "title": "Trim long Bash output", "description": "Show the model the start, error lines and end of long Bash output; the full output is saved to a file whose path is included.", "default": true },
+    "bashTrimChars": { "type": "number", "title": "Trim Bash output above (characters)", "description": "Bash output longer than this (stdout plus stderr) is trimmed to about 60% of it.", "default": 10000 },
+    "cacheDir": { "type": "string", "title": "Cache folder", "description": "Where summaries, logs and saved Bash output go. Empty: the plugin's data folder under your Claude config folder.", "default": "" },
+    "retentionDays": { "type": "number", "title": "Keep cached files for (days)", "description": "Cached summaries, logs and saved Bash output not used for this long are deleted.", "default": 30 },
+    "debugForceFallback": { "type": "string", "title": "Test switch: force a fallback", "description": "For testing only. Makes compaction fail at the chosen step so the built-in result is used.", "default": "off", "options": ["off", "prepare", "layout", "timeout", "overrun", "throw-after-core"] }
+  }
+}

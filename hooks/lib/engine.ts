@@ -1,0 +1,571 @@
+// The compaction engine: keeps a parsed copy of the session transcript, prepares tier summaries
+// in the background, and at a compaction swaps Claude Code's summary message for the rebuilt
+// history. Every failure ends in Claude Code's own compaction result, untouched.
+
+import type { EngineInterface, SessionCompactInput, SessionCompacted, SessionCompactResult, SessionMessage } from 'claude-code'
+import { blockHashOf, blockRaw, makeBlocks, PROMPT_VERSION, type Block } from './blocks'
+import { cacheGet, cachePut, cacheTouch, cleanup, joinPath, newCache, type CacheState } from './cache'
+import { SUMMARY_MODEL, type Config } from './config'
+import { hashText } from './hash'
+import { fitLayout, guessSizes, HDR_TIERS, renderLayout, tierCounts, type LayoutBlock } from './layout'
+import { logWrite, newLog, setLogTarget, type LogState } from './log'
+import { newStats, scriptTiers, standInTiers, summarizeWithModel, type CompleteFn, type SumStats, type Tiers } from './summaries'
+import { buildStretches, MARKER, messageFingerprints, Transcript, type Ev } from './transcript'
+
+const CHUNK = 4 * 1024 * 1024
+const MAX_FAILS = 3
+const MIN_LAYOUT_TOKENS = 8000
+
+export class Fallback extends Error {
+  constructor(readonly reason: string, detail?: string) {
+    super(detail ? `${reason}: ${detail}` : reason)
+  }
+}
+
+type Tx = { path: string; offset: number; t: Transcript; pending: Uint8Array }
+
+export type Sess = {
+  cfg: Config
+  isSetUp: boolean
+  root: string | undefined
+  sessionId: string
+  cache: CacheState
+  log: LogState
+  tx: Tx | undefined
+  txChain: Promise<unknown>
+  fails: Map<string, number>
+  standIns: Map<string, Tiers>
+  prep: { isRunning: boolean; lastStart: number }
+  idle: { isRunning: boolean }
+  nb: { lastAt: number; lastTokens: number }
+}
+
+export function newSess(cfg: Config): Sess {
+  return {
+    cfg,
+    isSetUp: false,
+    root: undefined,
+    sessionId: 'unknown',
+    cache: newCache(undefined),
+    log: newLog(),
+    tx: undefined,
+    txChain: Promise.resolve(),
+    fails: new Map(),
+    standIns: new Map(),
+    prep: { isRunning: false, lastStart: 0 },
+    idle: { isRunning: false },
+    nb: { lastAt: 0, lastTokens: 0 },
+  }
+}
+
+const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err)).slice(0, 300)
+
+/** Finds the data folder (or the configured cache folder) and points the cache and log at it. */
+export async function setUp($: EngineInterface, s: Sess): Promise<void> {
+  if (s.isSetUp) return
+  s.isSetUp = true
+  try {
+    s.sessionId = await $.session.id()
+  } catch {
+    // keep 'unknown'
+  }
+  let root: string | undefined = s.cfg.cacheDir || undefined
+  if (root === undefined) {
+    try {
+      root = (await $.process.hookEnv()).CLAUDE_PLUGIN_DATA || undefined
+    } catch {
+      root = undefined
+    }
+  }
+  s.root = root
+  s.cache = newCache(root)
+  setLogTarget(s.log, root, s.sessionId)
+}
+
+export function log($: EngineInterface, s: Sess, row: Record<string, unknown>): Promise<void> {
+  return logWrite($, s.log, row)
+}
+
+/** Daily cleanup of files past the retention time. */
+export async function maybeCleanup($: EngineInterface, s: Sess): Promise<void> {
+  if (s.root === undefined) return
+  const now = Date.now()
+  const last = await $.store.get('lastCleanup')
+  if (typeof last === 'number' && now - last < 86400000) return
+  await $.store.set('lastCleanup', now)
+  const removed = await cleanup($, s.root, s.cfg.retentionDays, now)
+  await log($, s, { event: 'cleanup', removed })
+}
+
+function b64ToBytes(b64: string): Uint8Array {
+  const f = (Uint8Array as unknown as { fromBase64?: (s: string) => Uint8Array }).fromBase64
+  if (f) return f(b64)
+  const bin = atob(b64)
+  const out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+  return out
+}
+
+/**
+ * Reads what was added to the transcript since the last call. Calls are serialised. Bytes are
+ * decoded up to the last newline only, so a character split between two reads is never cut.
+ */
+export function refreshTranscript($: EngineInterface, s: Sess): Promise<void> {
+  const run = async (): Promise<void> => {
+    const path = (await $.session.info()).transcriptPath
+    if (!path) throw new Fallback('no-transcript-path')
+    if (s.tx === undefined || s.tx.path !== path) s.tx = { path, offset: 0, t: new Transcript(), pending: new Uint8Array(0) }
+    const tx = s.tx
+    const { size } = await $.fs.stat(path)
+    if (size < tx.offset) {
+      // The file was replaced: start over.
+      s.tx = { path, offset: 0, t: new Transcript(), pending: new Uint8Array(0) }
+      return run()
+    }
+    const dec = new TextDecoder()
+    while (tx.offset < size) {
+      const length = Math.min(CHUNK, size - tx.offset)
+      const got = await $.fs.read(path, { as: 'bytes', offset: tx.offset, length })
+      const bytes = b64ToBytes(got.base64)
+      if (bytes.length === 0) break
+      tx.offset += bytes.length
+      let buf = bytes
+      if (tx.pending.length > 0) {
+        buf = new Uint8Array(tx.pending.length + bytes.length)
+        buf.set(tx.pending)
+        buf.set(bytes, tx.pending.length)
+      }
+      const nl = buf.lastIndexOf(10)
+      if (nl === -1) {
+        tx.pending = buf
+        continue
+      }
+      tx.pending = buf.slice(nl + 1)
+      tx.t.feed(dec.decode(buf.subarray(0, nl + 1)))
+    }
+  }
+  const p = s.txChain.then(run, run)
+  s.txChain = p.catch(() => undefined)
+  return p
+}
+
+export function keyOf(s: Sess, b: Block): string {
+  return hashText(`${s.cfg.summarizer}|${PROMPT_VERSION}|${blockHashOf(b)}`)
+}
+
+/** The live session's blocks (the newest one still open). */
+export function liveBlocks(s: Sess): Block[] {
+  if (s.tx === undefined) return []
+  const { stretches } = buildStretches(s.tx.t.chain())
+  return makeBlocks(stretches, true)
+}
+
+/** Blocks that could ever show in a layout of this budget (all one-line, newest first, until full). */
+export function withinHorizon(s: Sess, blocks: readonly Block[], slack = 1.15): Block[] {
+  const limit = s.cfg.budgetTokens * s.cfg.charsPerToken * slack
+  let cum = 0
+  const out: Block[] = []
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const b = blocks[i] as Block
+    cum += 40 + (b.uv ? b.uv.length + 1 : 0) + 170
+    if (cum > limit) break
+    out.push(b)
+  }
+  return out.reverse()
+}
+
+export type Level = { tokens: number; threshold: number | undefined; window: number; isAuto: boolean }
+
+export async function contextLevel($: EngineInterface): Promise<Level> {
+  const u = await $.session.usage({ breakdown: 'summary' })
+  const bd = u.context.breakdown
+  return {
+    tokens: u.context.tokens ?? bd?.totalTokens ?? 0,
+    threshold: bd?.autoCompactThreshold,
+    window: bd?.rawMaxTokens ?? u.context.window,
+    isAuto: bd?.isAutoCompactEnabled ?? false,
+  }
+}
+
+function addStats(a: SumStats, b: SumStats): void {
+  a.calls += b.calls
+  a.failedCalls += b.failedCalls
+  a.inputTokens += b.inputTokens
+  a.outputTokens += b.outputTokens
+  a.cacheReadTokens += b.cacheReadTokens
+  a.cacheWriteTokens += b.cacheWriteTokens
+}
+
+/** Blocks that still need a model summary: no cache entry, not given up on, raw text still there. */
+async function missing($: EngineInterface, s: Sess, blocks: readonly Block[]): Promise<Block[]> {
+  const now = Date.now()
+  const out: Block[] = []
+  for (const b of blocks) {
+    const k = keyOf(s, b)
+    if (s.standIns.has(k) || (s.fails.get(k) ?? 0) >= MAX_FAILS) continue
+    if ((await cacheGet($, s.cache, k, now)) !== undefined) continue
+    if (b.events.some(e => e.raw === null)) continue
+    out.push(b)
+  }
+  return out
+}
+
+/** Summarises blocks with the configured model and stores the results. */
+async function summarizeBlocks($: EngineInterface, s: Sess, blocks: readonly Block[], deadline: number | undefined): Promise<SumStats & { blocks: number; standIns: number; ms: number }> {
+  const t0 = Date.now()
+  const by = s.cfg.summarizer
+  if (by === 'script' || blocks.length === 0) return { ...newStats(), blocks: 0, standIns: 0, ms: 0 }
+  const model = SUMMARY_MODEL[by]
+  const items = blocks.map(b => ({ id: keyOf(s, b), raw: blockRaw(b) ?? '', s4: b.s4 }))
+  const complete: CompleteFn = async req => {
+    const left = deadline === undefined ? 600000 : Math.max(5000, deadline - Date.now())
+    try {
+      const r = await $.model.complete({
+        model,
+        system: req.system,
+        prompt: req.prompt,
+        maxTokens: req.maxTokens,
+        effort: 'medium',
+        thinking: true,
+        timeoutMs: Math.min(600000, left),
+      })
+      return r.isAnswered ? { text: r.text, usage: r.usage } : { usage: r.usage, error: r.reason }
+    } catch (err) {
+      return { error: errText(err) }
+    }
+  }
+  const out = await summarizeWithModel(items, complete, { concurrency: 3, isExpired: () => deadline !== undefined && Date.now() > deadline })
+  let standIns = 0
+  for (const [id, t] of out.done) {
+    if (t.standIn.length === 0) {
+      try {
+        await cachePut($, s.cache, id, t, by, Date.now())
+      } catch {
+        // memory copy is kept even when the disk write fails
+      }
+    } else {
+      standIns++
+      const n = (s.fails.get(id) ?? 0) + 1
+      s.fails.set(id, n)
+      if (n >= MAX_FAILS) s.standIns.set(id, { light: t.light, heavy: t.heavy, line: t.line })
+    }
+  }
+  return { ...out.stats, blocks: out.done.size, standIns, ms: Date.now() - t0 }
+}
+
+/**
+ * The finished blocks a compaction now would show as summaries and that have none yet: a first fit
+ * over the live session with guessed summary sizes (the messages Claude Code keeps are not known yet).
+ */
+async function likelyNeeded($: EngineInterface, s: Sess, blocks: readonly Block[]): Promise<Block[]> {
+  if (s.cfg.summarizer === 'script' || blocks.length === 0) return []
+  const now = Date.now()
+  const lbs: LayoutBlock[] = []
+  for (const b of blocks) {
+    const t = (await cacheGet($, s.cache, keyOf(s, b), now)) ?? s.standIns.get(keyOf(s, b))
+    lbs.push({ stretch: b.stretch, s4: b.s4, uv: b.uv, guess: guessSizes(b.rawLen), ...(t ? { light: t.light, heavy: t.heavy, line: t.line } : {}) })
+  }
+  const current = (blocks[blocks.length - 1] as Block).stretch
+  const fit = fitLayout(lbs, s.cfg.budgetTokens - 3000, s.cfg.charsPerToken, current)
+  const want = blocks.filter((b, i) => b.isFinal && fit.assign[i] !== null && fit.assign[i] !== 'S4' && (lbs[i] as LayoutBlock).light === undefined)
+  return missing($, s, want)
+}
+
+/** Drops raw texts no longer needed: blocks of closed stretches that are summarised or past the horizon. */
+function dropRaw(s: Sess, blocks: readonly Block[]): void {
+  if (blocks.length === 0) return
+  const lastStretch = (blocks[blocks.length - 1] as Block).stretch
+  const keep = new Set(withinHorizon(s, blocks))
+  // Blocks near the horizon keep their hash (so cached summaries still match after the raw text
+  // is gone); older ones are never shown and are not worth hashing.
+  const near = new Set(withinHorizon(s, blocks, 2))
+  for (const b of blocks) {
+    if (b.stretch >= lastStretch) continue
+    if (s.cfg.summarizer === 'script') {
+      for (const e of b.events) e.raw = null
+      continue
+    }
+    if (near.has(b)) blockHashOf(b)
+    const isDone = near.has(b) && (s.cache.mem.has(keyOf(s, b)) || s.standIns.has(keyOf(s, b)))
+    if (isDone || !keep.has(b)) for (const e of b.events) e.raw = null
+  }
+}
+
+/** Background work: summarise the finished blocks a coming compaction may need. */
+export async function prepare($: EngineInterface, s: Sess, reason: string): Promise<void> {
+  if (s.prep.isRunning || !s.cfg.enabled) return
+  s.prep.isRunning = true
+  s.prep.lastStart = Date.now()
+  try {
+    await setUp($, s)
+    // Always read the transcript ahead (in every mode), so a compaction only reads the last part.
+    const t0 = Date.now()
+    const before = s.tx?.offset ?? 0
+    await refreshTranscript($, s)
+    const parseMs = Date.now() - t0
+    const readBytes = (s.tx?.offset ?? 0) - before
+    if (parseMs > 2000) await log($, s, { event: 'transcript-read', reason, readBytes, ms: parseMs })
+    const blocks = liveBlocks(s)
+    if (s.cfg.summarizer !== 'script' && s.cfg.prepareInBackground) {
+      const lv = await contextLevel($)
+      const point = lv.threshold ?? lv.window
+      if (lv.tokens >= (s.cfg.prepareFromPercent / 100) * point) {
+        const todo = await missing($, s, withinHorizon(s, blocks).filter(b => b.isFinal))
+        if (todo.length > 0) {
+          const r = await summarizeBlocks($, s, todo, undefined)
+          await log($, s, { event: 'prepare', reason, contextTokens: lv.tokens, point, sessionBlocks: blocks.length, parseMs, ...r })
+        }
+      }
+    }
+    dropRaw(s, blocks)
+  } catch (err) {
+    await log($, s, { event: 'prepare-error', reason, error: errText(err) })
+  } finally {
+    s.prep.isRunning = false
+  }
+}
+
+/** At a natural break: prepare, then compact if the context is past the configured share. */
+export async function onIdle($: EngineInterface, s: Sess): Promise<void> {
+  if (s.idle.isRunning || !s.cfg.enabled) return
+  s.idle.isRunning = true
+  try {
+    if ((await $.session.info()).state?.status !== 'idle') return
+    await prepare($, s, 'idle')
+    if (!s.cfg.naturalBreak) return
+    if ((await $.session.info()).state?.status !== 'idle') return
+    const lv = await contextLevel($)
+    if (!lv.isAuto || lv.threshold === undefined || lv.threshold <= 0) return
+    const pct = (100 * lv.tokens) / lv.threshold
+    if (pct < s.cfg.naturalBreakPercent) return
+    // Don't try again and again if a compaction didn't bring the context down.
+    const now = Date.now()
+    if (now - s.nb.lastAt < 600000 && lv.tokens < s.nb.lastTokens + 0.05 * lv.threshold) return
+    s.nb = { lastAt: now, lastTokens: lv.tokens }
+    await log($, s, { event: 'natural-break', contextTokens: lv.tokens, threshold: lv.threshold, pct: Math.round(pct) })
+    $.ui.toast(`Compacting now, at a natural break (${Math.round(pct)}% of the auto-compact point)`)
+    try {
+      await $.session.compact({})
+    } catch {
+      // Headless sessions refuse $.session.compact; /compact through the command queue works there.
+      try {
+        await $.command.run({ command: 'compact', args: '' })
+      } catch (err) {
+        await log($, s, { event: 'natural-break-error', error: errText(err) })
+      }
+    }
+  } catch (err) {
+    await log($, s, { event: 'idle-error', error: errText(err) })
+  } finally {
+    s.idle.isRunning = false
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compaction
+
+function keptChars(kept: readonly SessionMessage[]): number {
+  let n = 0
+  for (const m of kept) {
+    n += m.text.length
+    for (const u of m.toolUses) n += JSON.stringify(u.input ?? '').length + 40
+    for (const r of m.toolResults ?? []) n += (r.text ?? '').length + 40
+  }
+  return n
+}
+
+type Cut = { stretches: Ev[][]; index: number; by: 'handle' | 'fingerprint' }
+
+/** Where the messages Claude Code kept start, in the newest stretch of the transcript. */
+function findCut(s: Sess, kept: readonly SessionMessage[]): Cut | undefined {
+  if (s.tx === undefined) return undefined
+  const { stretches, rowStart } = buildStretches(s.tx.t.chain())
+  const first = kept[0] as SessionMessage
+  const h = first.handle ?? first.uuid
+  if (h !== undefined && rowStart.has(h)) return { stretches, index: rowStart.get(h) as number, by: 'handle' }
+  // By content: the kept messages' events, matched against the end of the newest stretch.
+  const fps = kept.flatMap(m => messageFingerprints(m))
+  const last = stretches[stretches.length - 1] ?? []
+  if (fps.length === 0) return undefined
+  for (let j = last.length - 1; j >= 0; j--) {
+    if (last[j]?.fp !== fps[0]) continue
+    let ok = true
+    for (let k = 1; k < fps.length && j + k < last.length; k++) {
+      if (last[j + k]?.fp !== fps[k]) {
+        ok = false
+        break
+      }
+    }
+    if (ok) return { stretches, index: j, by: 'fingerprint' }
+  }
+  return undefined
+}
+
+export function frameText(transcriptPath: string, instructions: string | undefined): string {
+  const lines = [
+    MARKER,
+    'Your context was just compacted: the text below is all you retain of the session so far, together with the messages after this one, which are the newest messages from before the compaction, kept word for word. Carry on as the same agent.',
+    `If you need exact details that were cut (full tool output, file contents, long messages), read the full transcript at: ${transcriptPath}`,
+  ]
+  if (instructions && instructions.trim()) lines.push(`The compaction was asked to keep in mind: ${instructions.trim()}`)
+  lines.push('', '=== EARLIER IN THIS SESSION (compacted) ===')
+  return lines.join('\n') + '\n'
+}
+
+/** Builds the compaction result from core's result, or throws a Fallback. */
+async function build($: EngineInterface, e: SessionCompactInput, core: SessionCompacted, s: Sess, deadline: number): Promise<{ result: SessionCompacted; info: Record<string, unknown> }> {
+  const cfg = s.cfg
+  const cpt = cfg.charsPerToken
+  const inHandles = new Set(e.messages.map(m => m.handle).filter((h): h is string => h !== undefined))
+  const cm = core.messages
+  const fresh = cm.filter(m => m.handle === undefined || !inHandles.has(m.handle))
+  if (fresh.length !== 1 || fresh[0] !== cm[0] || cm[0]?.role !== 'user') throw new Fallback('unexpected-core-shape', `${fresh.length} new of ${cm.length}`)
+  const kept = cm.slice(1)
+  if (kept.length === 0) throw new Fallback('no-kept-messages')
+
+  let cut = findCut(s, kept)
+  if (cut === undefined) {
+    await refreshTranscript($, s)
+    cut = findCut(s, kept)
+  }
+  if (cut === undefined) throw new Fallback('cut-not-found')
+
+  const tailTokens = Math.floor(keptChars(kept) / cpt) + 60
+  const frame = frameText(s.tx?.path ?? '', e.instructions)
+  const layoutBudget = cfg.budgetTokens - tailTokens - Math.floor(frame.length / cpt)
+  if (layoutBudget < MIN_LAYOUT_TOKENS) throw new Fallback('tail-too-big', `${tailTokens} tokens kept`)
+
+  const current = cut.stretches.length - 1
+  const hist = cut.stretches.map((ev, i) => (i === current ? ev.slice(0, cut.index) : ev))
+  const blocks = makeBlocks(hist, false)
+  if (blocks.length === 0) throw new Fallback('no-history')
+  if (cfg.debugForceFallback === 'layout') throw new Fallback('forced-layout')
+
+  const now = Date.now()
+  // Only blocks inside the horizon can show; older ones are left to the stand-ins (and get dropped).
+  const horizon = new Set(withinHorizon(s, blocks))
+  const keyAt = (i: number): string => keyOf(s, blocks[i] as Block)
+  const lbs: LayoutBlock[] = blocks.map(b => ({ stretch: b.stretch, s4: b.s4, uv: b.uv, guess: guessSizes(b.rawLen) }))
+  const fill = async (i: number): Promise<boolean> => {
+    const lb = lbs[i] as LayoutBlock
+    if (lb.light !== undefined) return true
+    const b = blocks[i] as Block
+    if (!horizon.has(b)) return false
+    const t: Tiers | undefined = cfg.summarizer === 'script' ? scriptTiers(b.events) : (await cacheGet($, s.cache, keyAt(i), now)) ?? s.standIns.get(keyAt(i))
+    if (t === undefined) return false
+    lb.light = t.light
+    lb.heavy = t.heavy
+    lb.line = t.line
+    return true
+  }
+  for (let i = 0; i < lbs.length; i++) await fill(i)
+
+  const sum = { ...newStats(), blocks: 0, standIns: 0, ms: 0, rounds: 0 }
+  for (let round = 0; round < 3; round++) {
+    const fit = fitLayout(lbs, layoutBudget, cpt, current)
+    const need = fit.assign.map((t, i) => (t !== null && t !== 'S4' && (lbs[i] as LayoutBlock).light === undefined && horizon.has(blocks[i] as Block) ? i : -1)).filter(i => i >= 0)
+    if (need.length === 0 || Date.now() > deadline) break
+    const todo = await missing($, s, need.map(i => blocks[i] as Block))
+    if (todo.length === 0) break
+    sum.rounds++
+    const r = await summarizeBlocks($, s, todo, deadline)
+    addStats(sum, r)
+    sum.blocks += r.blocks
+    sum.standIns += r.standIns
+    sum.ms += r.ms
+    for (const i of need) await fill(i)
+  }
+  // Anything still missing gets the benchmark's stand-ins, then the final fit uses real sizes only.
+  const standIn = new Set<number>()
+  lbs.forEach((lb, i) => {
+    if (lb.light !== undefined) return
+    const t = standInTiers((blocks[i] as Block).s4)
+    lb.light = t.light
+    lb.heavy = t.heavy
+    lb.line = t.line
+    lb.guess = undefined
+    standIn.add(i)
+  })
+  const fit = fitLayout(lbs, layoutBudget, cpt, current)
+  // Stand-ins that actually show (a block shown in full needs no summary).
+  const standInsUsed = [...standIn].filter(i => fit.assign[i] !== null && fit.assign[i] !== 'S4').length
+  const layout = renderLayout(lbs, fit.assign, current, HDR_TIERS)
+  const text = frame + layout
+  const total = Math.floor(text.length / cpt) + tailTokens
+  if (total > cfg.budgetTokens || cfg.debugForceFallback === 'overrun') throw new Fallback('overrun', `${total} > ${cfg.budgetTokens}`)
+
+  const result: SessionCompacted = {
+    messages: [{ role: 'user', text, toolUses: [] }, ...kept],
+    tokensBefore: core.tokensBefore,
+    usage: core.usage,
+  }
+  const usedKeys = blocks.map((_, i) => i).filter(i => fit.assign[i] !== null && fit.assign[i] !== 'S4' && !standIn.has(i)).map(keyAt)
+  const info = {
+    stretches: cut.stretches.length,
+    cutBy: cut.by,
+    blocks: blocks.length,
+    tiers: tierCounts(fit.assign),
+    a: Math.round(fit.a),
+    dropped: fit.dropped,
+    layoutTokens: Math.floor(text.length / cpt),
+    tailTokens,
+    keptMessages: kept.length,
+    estTotalTokens: total,
+    summarizedNow: sum,
+    standInsUsed,
+    usedKeys: usedKeys.length,
+  }
+  // Keep the entries this compaction used from expiring, later and off the hook's clock.
+  $.clock.after(1000, () => {
+    void cacheTouch($, s.cache, usedKeys, cfg.retentionDays, Date.now()).catch(() => undefined)
+    dropRaw(s, liveBlocks(s))
+  })
+  return { result, info }
+}
+
+/** The `session.compact` hook. */
+export async function compactHook($: EngineInterface, e: SessionCompactInput, next: (e: SessionCompactInput) => Promise<SessionCompactResult>, s: Sess): Promise<SessionCompactResult> {
+  const cfg = s.cfg
+  if (!cfg.enabled || e.agentId !== undefined || e.trigger === 'precompute') return next(e)
+  const t0 = Date.now()
+  const deadline = t0 + cfg.compactWaitSeconds * 1000
+  // Prepare while core compacts: read the transcript and summarise finished blocks still missing.
+  const pre = (async (): Promise<unknown> => {
+    await setUp($, s)
+    if (cfg.debugForceFallback === 'prepare') throw new Fallback('forced-prepare')
+    await refreshTranscript($, s)
+    const todo = await likelyNeeded($, s, liveBlocks(s))
+    return todo.length > 0 ? summarizeBlocks($, s, todo, deadline) : undefined
+  })().then(r => ({ ok: true as const, r }), (err: unknown) => ({ ok: false as const, err }))
+
+  const core = await next(e)
+  const coreMs = Date.now() - t0
+  if (core.skip !== undefined) return core
+  if (cfg.debugForceFallback === 'throw-after-core') throw new Error('forced failure after core (test switch)')
+  // Test switch: hang, so the engine's budget runs out and the .catch replays core's result.
+  if (cfg.debugForceFallback === 'timeout') await new Promise<void>(() => undefined)
+  try {
+    const p = await pre
+    if (!p.ok) throw p.err
+    const { result, info } = await build($, e, core, s, deadline)
+    await log($, s, {
+      event: 'compact',
+      trigger: e.trigger,
+      ms: Date.now() - t0,
+      coreMs,
+      coreTokensBefore: core.tokensBefore ?? null,
+      coreTokensAfter: core.tokensAfter ?? null,
+      summarizer: cfg.summarizer,
+      prepared: p.r ?? null,
+      ...info,
+    })
+    return result
+  } catch (err) {
+    const reason = err instanceof Fallback ? err.reason : 'error'
+    await log($, s, { event: 'fallback', trigger: e.trigger, reason, error: errText(err), ms: Date.now() - t0, coreMs })
+    $.ui.toast(`Compaction: kept Claude Code's own summary (${reason}); details in the plugin log`)
+    return core
+  }
+}
+
+export { joinPath }

@@ -1,0 +1,5 @@
+variant,label,recall_pct
+builtin,Built-in compaction,50
+better,better-compaction (45k budget),77
+cleanlog,Cleaned full log (no summaries),79
+full,No compaction (full history),94

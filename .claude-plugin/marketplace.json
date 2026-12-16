@@ -1,0 +1,6 @@
+{
+  "name": "better-compaction",
+  "owner": { "name": "August-B-F" },
+  "description": "Better compaction for Claude Code: a rebuilt, tiered history of the whole session instead of one short summary.",
+  "plugins": [{ "name": "better-compaction", "source": "./" }]
+}
