@@ -1,6 +1,6 @@
 {
   "name": "better-compaction",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Changes what Claude keeps when it auto-compacts. Recent chat stays word for word, older stuff gets squeezed more the older it is. Falls back to the built-in compaction on any error.",
   "author": { "name": "August-B-F" },
   "homepage": "https://github.com/August-B-F/better-compaction",
@@ -17,7 +17,7 @@
     "prepareInBackground": { "type": "boolean", "title": "Prepare summaries in the background", "description": "Write summaries of finished blocks while the session is idle or working, so compaction itself is quick.", "default": true },
     "prepareFromPercent": { "type": "number", "title": "Start preparing at (% of auto-compact point)", "description": "Background summaries start once the context is past this share of the auto-compact point.", "default": 50 },
     "compactWaitSeconds": { "type": "number", "title": "Max wait for summaries at compaction (seconds)", "description": "How long a compaction waits for missing summaries before using plain stand-ins for them.", "default": 120 },
-    "skipBuiltinSummary": { "type": "boolean", "title": "Skip Claude Code's own summary", "description": "Off is the safe default, Claude Code still writes its full summary as the fallback. On means it only runs over the newest messages, so compaction takes seconds, and the full built-in compaction only runs if better-compaction fails.", "default": false },
+    "skipBuiltinSummary": { "type": "boolean", "title": "Skip Claude Code's own summary", "description": "On by default. Claude Code's own step only runs over the newest messages, so compaction takes seconds, and the full built-in compaction only runs if better-compaction fails. Off makes Claude Code write its full summary first every time, which takes about 2 min.", "default": true },
     "bashTrim": { "type": "boolean", "title": "Trim long Bash output", "description": "Show the model the start, error lines and end of long Bash output. The full output is saved to a file whose path is included.", "default": true },
     "bashTrimChars": { "type": "number", "title": "Trim Bash output above (characters)", "description": "Bash output longer than this (stdout plus stderr) is trimmed to about 60% of it.", "default": 10000 },
     "cacheDir": { "type": "string", "title": "Cache folder", "description": "Where summaries, logs and saved Bash output go. Empty means the plugin's data folder under your Claude config folder.", "default": "" },

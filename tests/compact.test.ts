@@ -4,7 +4,7 @@ import { MARKER } from '../hooks/lib/transcript'
 import { cacheGet, newCache } from '../hooks/lib/cache'
 import { coreLike, DATA, longSession, TPATH, TranscriptBuilder, world } from './fixtures'
 
-const OPTS = { budgetTokens: 15000 }
+const OPTS = { budgetTokens: 15000, skipBuiltinSummary: false }
 
 function logRows(files: Map<string, string>): Record<string, unknown>[] {
   const t = files.get(`${DATA}/logs/sess-1.jsonl`) ?? ''
@@ -183,7 +183,7 @@ describe('falling back to the built-in result', () => {
     expect((log?.standInsUsed as number) > 0).toBe(true)
   })
 
-  test('precompute, a subagent and a skipped compaction pass through untouched', async ($, on) => {
+  test('precompute, a subagent and a skipped compaction pass through untouched', { options: { skipBuiltinSummary: false } }, async ($, on) => {
     const tb = longSession(10)
     const w = world(on, { files: { [TPATH]: tb.jsonl() } })
     on('session.compact', (_, e) => (e.trigger === 'manual' ? { skip: 'vetoed' } : coreLike(2)(e)))

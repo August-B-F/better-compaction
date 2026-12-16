@@ -30,7 +30,7 @@ It also compacts when you're idle and close to the limit instead of in the middl
 
 ## cost and speed
 
-It costs about 11% more usage. Most of that is the Sonnet summaries and having more left in the context after a compaction, about 19k more than the built-in one leaves for me (that varies a lot).
+It costs about 9% more usage. Most of that is the Sonnet summaries and having more left in the context after a compaction, about 19k more than the built-in one leaves for me (that varies a lot).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/size-dark.svg">
@@ -38,18 +38,18 @@ It costs about 11% more usage. Most of that is the Sonnet summaries and having m
   <img alt="Histogram of what 99 built-in compactions left, median 26k tokens, most between 15k and 40k, one over 100k. better-compaction is marked at up to 45k" src="docs/size-light.svg">
 </picture>
 
-Compaction takes as long as before by default, around 2 min for me, because it waits for Claude Code's own summary as a fallback. Turn on `skipBuiltinSummary` and it's a few seconds, but if the plugin fails then the full built-in one runs after.
+Compaction takes a few seconds, the built-in one takes around 2 min for me. If the plugin fails the full built-in one runs after it, so that one is slow. Turn `skipBuiltinSummary` off if you want Claude Code's full summary ready first every time, then it's as slow as before.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/time-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/time-light.svg">
-  <img alt="Seconds per compaction. Built-in median 114 s, middle half 90 to 156 s, range 51 to 297 s. better-compaction by default the same. better-compaction with skip on 2.8 s, at most 8 s, in test sessions" src="docs/time-light.svg">
+  <img alt="Seconds per compaction. Built-in median 114 s, middle half 90 to 156 s, range 51 to 297 s. better-compaction 2.8 s, at most 8 s, in test sessions. better-compaction with skipBuiltinSummary off the same as built-in" src="docs/time-light.svg">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/cost-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/cost-light.svg">
-  <img alt="Extra usage per stretch of work compared with built-in compaction. Default with Sonnet summaries +$1.21 (+11%), recall 77.5%. Default with the built-in summary skipped +$0.96 (+9%). Haiku summaries +$0.53 (+5%), recall 75.3%. Script summaries +$0.44 (+4%), recall 71.6%" src="docs/cost-light.svg">
+  <img alt="Extra usage per stretch of work compared with built-in compaction. Default with Sonnet summaries +$0.96 (+9%), recall 77.5%. Sonnet with the full built-in summary kept +$1.21 (+11%). Haiku summaries +$0.28 (+3%), recall 75.3%. Script summaries +$0.19 (+2%), recall 71.6%" src="docs/cost-light.svg">
 </picture>
 
 The numbers behind the charts are in [docs/data](docs/data) and `python docs/make_charts.py` redoes them.
@@ -71,7 +71,7 @@ Tested on Claude Code 2.1.348, headless on Windows. Haven't tried it in VS Code 
 | `enabled` | on | off = normal compaction |
 | `budgetTokens` | 45000 | how much it keeps after a compaction |
 | `summarizer` | sonnet | `sonnet`, `haiku` (10x cheaper, bit worse) or `script` (no model, forgets more old stuff) |
-| `skipBuiltinSummary` | off | skip Claude Code's own summary so compaction takes seconds |
+| `skipBuiltinSummary` | on | skip Claude Code's own full summary so compaction takes seconds, off = wait for it every time |
 | `naturalBreak` | on | compact when idle and near the limit |
 | `naturalBreakPercent` | 90 | how near |
 | `prepareInBackground` | on | write summaries in the background |

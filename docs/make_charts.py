@@ -184,10 +184,10 @@ def cost_table():
     total = lambda c: sum(v for k, v in c.items() if k != 'n')
     base = cycle(first, 0.0, a['core_summary_usd'])
     variants = [
-        ('sonnet', 'Default (Sonnet summaries)', a['summaries_sonnet_usd'], a['core_summary_usd'], a['recall_sonnet_pct']),
-        ('sonnet-skip', 'Default, built-in summary skipped', a['summaries_sonnet_usd'], a['tail_core_usd'], a['recall_sonnet_pct']),
-        ('haiku', 'Haiku summaries', a['summaries_haiku_usd'], a['core_summary_usd'], a['recall_haiku_pct']),
-        ('script', 'Script summaries (no model)', 0.0, a['core_summary_usd'], a['recall_script_pct']),
+        ('sonnet-skip', 'Default (Sonnet summaries)', a['summaries_sonnet_usd'], a['tail_core_usd'], a['recall_sonnet_pct']),
+        ('sonnet', 'Sonnet, full built-in summary kept', a['summaries_sonnet_usd'], a['core_summary_usd'], a['recall_sonnet_pct']),
+        ('haiku', 'Haiku summaries', a['summaries_haiku_usd'], a['tail_core_usd'], a['recall_haiku_pct']),
+        ('script', 'Script summaries (no model)', 0.0, a['tail_core_usd'], a['recall_script_pct']),
     ]
     out_rows = []
     for key, label, summ, per_comp, recall in variants:

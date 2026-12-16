@@ -1,5 +1,5 @@
 variant,label,builtin_usd,extra_usd,extra_pct,recall_pct,compactions_per_stretch
-sonnet,Default (Sonnet summaries),10.85,1.21,11.1,77.5,1.067
-sonnet-skip,"Default, built-in summary skipped",10.85,0.96,8.9,77.5,1.067
-haiku,Haiku summaries,10.85,0.53,4.9,75.3,1.067
-script,Script summaries (no model),10.85,0.44,4.0,71.6,1.067
+sonnet-skip,Default (Sonnet summaries),10.85,0.96,8.9,77.5,1.067
+sonnet,"Sonnet, full built-in summary kept",10.85,1.21,11.1,77.5,1.067
+haiku,Haiku summaries,10.85,0.28,2.6,75.3,1.067
+script,Script summaries (no model),10.85,0.19,1.8,71.6,1.067

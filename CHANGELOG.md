@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- `skipBuiltinSummary` is on by default now. Compaction takes a few seconds instead of about 2 min, and the full built-in compaction still runs if better-compaction fails.
+
 ## 0.1.0
 
 First version.

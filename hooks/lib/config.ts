@@ -48,7 +48,7 @@ export const DEFAULTS: Config = {
   prepareInBackground: true,
   prepareFromPercent: 50,
   compactWaitSeconds: 120,
-  skipBuiltinSummary: false,
+  skipBuiltinSummary: true,
   bashTrim: true,
   bashTrimChars: 10000,
   cacheDir: '',
