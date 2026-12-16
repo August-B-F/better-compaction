@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 import { assistantEvent, toolResultEvent, toolUseEvent, userEvent } from '../hooks/lib/transcript'
+import { toBlock, type Block } from '../hooks/lib/blocks'
+import { cleanFloorLine, floorInput, scriptFloorLine } from '../hooks/lib/floor'
 import { batches, cutAtSentence, HEAVY_SYS, keyTokens, LIGHT_SYS, LINE_SYS, scriptTiers, splitMarked, summarizeWithModel, type CompleteFn } from '../hooks/lib/summaries'
 import { defaultModel } from './fixtures'
 
@@ -114,5 +116,23 @@ describe('script summaries (no model call)', () => {
   test('helpers', () => {
     expect(cutAtSentence('One two. Three four five. Six.', 4)).toBe('One two.')
     expect(keyTokens('Error in /etc/app.conf after 30 s with RETRY_LIMIT set; see https://x.io/a.', 8)).toEqual(['https://x.io/a', '/etc/app.conf', 'RETRY_LIMIT', '30 s'])
+  })
+})
+
+describe('floor lines', () => {
+  const blk = (uv: string, reply: string): Block => toBlock([userEvent('u', uv, 0, false), assistantEvent('a', reply)], 0, true)
+
+  test('the script line lists the start of each request, cut to 45 words', () => {
+    const bs = Array.from({ length: 12 }, (_, i) => blk(`Request ${i} please do the thing with many extra words here`, 'Done.'))
+    const line = scriptFloorLine(bs)
+    expect(line.startsWith('Requests: Request 0 please do the thing with many; Request 1')).toBe(true)
+    expect(line.endsWith(' ...')).toBe(true)
+    expect(line.split(' ').length <= 46).toBe(true)
+  })
+
+  test("the model's input has each request and the reply's first sentence; the answer becomes one line", () => {
+    const input = floorInput([blk('Fix the build.', 'The build works again. Two tests were stale.')])
+    expect(input).toBe('REQUEST: Fix the build.\nREPLY: The build works again.')
+    expect(cleanFloorLine('In short: Fixed the\n build,  then shipped.')).toBe('Fixed the build, then shipped.')
   })
 })

@@ -173,6 +173,27 @@ describe('falling back to the built-in result', () => {
     expect(logRows(w.files).find(x => x.event === 'fallback')?.reason).toBe('tail-too-big')
   })
 
+  test('older stretches get a floor line from the model, cached for the next compaction', { options: OPTS }, async ($, on) => {
+    const tb = new TranscriptBuilder()
+    for (let i = 1; i <= 12; i++) tb.turn(i, `Request ${i}: please handle item ${i}. ` + `Detail ${i} `.repeat(150), `Done with request ${i}. ` + `Note ${i} `.repeat(600))
+    tb.boundary('an earlier summary')
+    for (let i = 13; i <= 24; i++) tb.turn(i, `Request ${i}: please handle item ${i}. ` + `Detail ${i} `.repeat(150), `Done with request ${i}. ` + `Note ${i} `.repeat(600))
+    const isFloor = (sys: string): boolean => sys.startsWith('You write the one line')
+    const w = world(on, { files: { [TPATH]: tb.jsonl() }, model: (sys, p) => (isFloor(sys) ? 'In short: Items 1 to 12 handled, value-84 at the end.' : defaultModel(sys, p)) })
+    on('session.compact', (_, e) => coreLike(2)(e))
+    const r1 = await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    const text = r1.messages?.[0]?.text ?? ''
+    expect(text).toContain('before the newest stretch) #####\nIn short: Items 1 to 12 handled, value-84 at the end.')
+    const floorCalls = w.prompts.filter(x => isFloor(x.system))
+    expect(floorCalls.length).toBe(1)
+    expect(floorCalls[0]?.prompt).toContain('REQUEST: Request 1: please handle item 1.')
+    expect(floorCalls[0]?.prompt).not.toContain('Request 13:')
+    const log = logRows(w.files).find(x => x.event === 'compact')
+    expect(log?.floor).toEqual(expect.objectContaining({ stretches: 1, written: 1 }))
+    await $.session.compact({ trigger: 'auto', messages: tb.messages })
+    expect(w.prompts.filter(x => isFloor(x.system)).length).toBe(1)
+  })
+
   test('light done, heavy and line failing: the light text is kept and reused, the rest comes from the script', { options: OPTS }, async ($, on) => {
     const tb = longSession(30)
     const w = world(on, { files: { [TPATH]: tb.jsonl() }, model: (sys, p) => (sys.startsWith('You clean up') ? defaultModel(sys, p) : undefined) })

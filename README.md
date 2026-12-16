@@ -12,7 +12,7 @@ I hate the built-in compaction, Claude basically turns into a new agent after it
 
 ## how it works
 
-When Claude Code compacts, the plugin rebuilds the history from the full transcript and swaps it in instead of the summary. There's one block per message you sent. New blocks stay as they were (no thinking, tool output cut to a short stub) and old ones get summarized by Sonnet in the background, shorter the older they are. Your own messages are always kept. It all fits in 45k tokens and gets rebuilt from scratch every time, so the 3rd compaction isn't a summary of a summary.
+When Claude Code compacts, the plugin rebuilds the history from the full transcript and swaps it in instead of the summary. There's one block per message you sent. New blocks stay as they were (no thinking, tool output cut to a short stub) and old ones get summarized by Sonnet in the background, shorter the older they are. Your own messages are always kept. It all fits in 45k tokens and gets rebuilt from scratch every time, so the 3rd compaction isn't a summary of a summary. In really long sessions the oldest blocks stop fitting, so every older part between two compactions keeps one line about what happened in it.
 
 It also compacts when you're idle and close to the limit instead of in the middle of something. If anything breaks you just get the normal compaction. Huge Bash output gets trimmed too and the full thing saved to a file, you can turn that off.
 

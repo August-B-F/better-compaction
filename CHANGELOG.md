@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.3
+
+- Every older stretch gets one line under its header on what it covered, written by the summariser model in the background and cached. These lines are counted first and never dropped, so a long session no longer loses its oldest stretches completely. If a line isn't ready, a script line listing the requests stands in.
+
 ## 0.1.2
 
 - When a compaction has to write summaries itself and runs out of time, the finished work is kept now. Each batch is done all the way before the next starts, newest blocks first, half-done summaries are reused on the next try, and anything still missing gets the script summary instead of a cut of the raw log. Before this, a compaction with nothing prepared could spend 2 min on Sonnet and then show none of it.

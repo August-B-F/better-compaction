@@ -94,7 +94,7 @@ export function newStats(): SumStats {
 }
 
 /** Runs tasks with at most `n` in flight. */
-async function pool<T>(tasks: (() => Promise<T>)[], n: number): Promise<T[]> {
+export async function pool<T>(tasks: (() => Promise<T>)[], n: number): Promise<T[]> {
   const out: T[] = new Array(tasks.length)
   let next = 0
   const worker = async (): Promise<void> => {

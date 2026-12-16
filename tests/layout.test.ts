@@ -58,6 +58,24 @@ describe('budget fitting', () => {
     expect(fit.tokens <= 2000).toBe(true)
   })
 
+  test('the floor: a line under each older stretch header, counted in the size, kept when every block of its stretch is dropped', () => {
+    const bl = blocks(20, 2400, i => (i < 10 ? 0 : 1))
+    const floor = ['what stretch one covered']
+    const fit = fitLayout(bl, 300, CPT, 1, HDR_TIERS, floor)
+    expect(fit.assign.slice(0, 10).every(t => t === null)).toBe(true)
+    expect(fit.tokens <= 300).toBe(true)
+    const text = renderLayout(bl, fit.assign, 1, HDR_TIERS, floor)
+    expect(text).toContain('compacted 1 time(s) before the newest stretch) #####\nIn short: what stretch one covered\n')
+    expect(text).not.toContain('In short: undefined')
+    expect(layoutLength(bl, fit.assign, 1, HDR_TIERS, floor)).toBe(text.length)
+    // A single stretch in the history still gets its header when it has a floor line.
+    const one = renderLayout(bl.slice(0, 10), bl.slice(0, 10).map(() => 'line'), 1, HDR_TIERS, floor)
+    expect(one).toContain('#####\nIn short: what stretch one covered')
+    expect(renderLayout(bl.slice(0, 10), bl.slice(0, 10).map(() => 'line'), 1, HDR_TIERS)).not.toContain('#####')
+    // Without the floor the same budget fits more blocks: the floor's line was paid for.
+    expect(fitLayout(bl, 300, CPT, 1).dropped <= fit.dropped).toBe(true)
+  })
+
   test('short and one-line blocks carry the user message verbatim; stretch headers when there are several', () => {
     const bl = blocks(6, 2400, i => (i < 3 ? 0 : 1))
     const text = renderLayout(bl, ['line', 'heavy', 'light', 'S4', 'S4', 'S4'], 1, HDR_TIERS)

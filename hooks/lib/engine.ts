@@ -7,9 +7,10 @@ import { blockHashOf, blockRaw, makeBlocks, PROMPT_VERSION, type Block } from '.
 import { cacheGet, cachePut, cacheTouch, cleanup, joinPath, newCache, type CacheState } from './cache'
 import { SUMMARY_MODEL, type Config } from './config'
 import { hashText } from './hash'
-import { fitLayout, guessSizes, HDR_TIERS, renderLayout, tierCounts, type LayoutBlock } from './layout'
+import { fitLayout, guessSizes, HDR_TIERS, renderLayout, tierCounts, type Floor, type LayoutBlock } from './layout'
 import { logWrite, newLog, setLogTarget, type LogState } from './log'
-import { newStats, scriptTiers, summarizeWithModel, type CompleteFn, type SumStats, type Tiers } from './summaries'
+import { cleanFloorLine, FLOOR_SYS, FLOOR_VERSION, floorInput, scriptFloorLine } from './floor'
+import { newStats, pool, scriptTiers, summarizeWithModel, type CompleteFn, type SumStats, type Tiers } from './summaries'
 import { buildStretches, MARKER, messageFingerprints, Transcript, type Ev } from './transcript'
 
 const CHUNK = 4 * 1024 * 1024
@@ -218,15 +219,9 @@ async function missing($: EngineInterface, s: Sess, blocks: readonly Block[]): P
   return out
 }
 
-/** Summarises blocks with the configured model and stores the results. */
-async function summarizeBlocks($: EngineInterface, s: Sess, blocks: readonly Block[], deadline: number | undefined): Promise<SumStats & { blocks: number; standIns: number; ms: number }> {
-  const t0 = Date.now()
-  const by = s.cfg.summarizer
-  if (by === 'script' || blocks.length === 0) return { ...newStats(), blocks: 0, standIns: 0, ms: 0 }
-  const model = SUMMARY_MODEL[by]
-  const byId = new Map(blocks.map(b => [keyOf(s, b), b] as const))
-  const items = blocks.map(b => ({ id: keyOf(s, b), raw: blockRaw(b) ?? '', s4: b.s4, known: s.partial.get(keyOf(s, b)) }))
-  const complete: CompleteFn = async req => {
+/** One model call through Claude Code, as the benchmark ran them; never throws. */
+function completeFn($: EngineInterface, model: string, deadline: number | undefined): CompleteFn {
+  return async req => {
     const left = deadline === undefined ? 600000 : Math.max(5000, deadline - Date.now())
     try {
       const r = await $.model.complete({
@@ -243,6 +238,72 @@ async function summarizeBlocks($: EngineInterface, s: Sess, blocks: readonly Blo
       return { error: errText(err) }
     }
   }
+}
+
+export type FloorStats = { stretches: number; cached: number; written: number; failed: number; script: number; ms: number }
+
+/**
+ * The floor line of every stretch before `current`: from the cache, else written by the model now
+ * (newest first, while time is left; `write` false never calls it), else the script line.
+ */
+async function stretchFloor($: EngineInterface, s: Sess, blocks: readonly Block[], current: number, deadline: number | undefined, write: boolean): Promise<{ floor: Floor; stats: FloorStats }> {
+  const t0 = Date.now()
+  const by = s.cfg.summarizer
+  const byStretch = new Map<number, Block[]>()
+  for (const b of blocks) {
+    if (b.stretch >= current) continue
+    const list = byStretch.get(b.stretch)
+    if (list) list.push(b)
+    else byStretch.set(b.stretch, [b])
+  }
+  const floor: (string | undefined)[] = []
+  const stats: FloorStats = { stretches: byStretch.size, cached: 0, written: 0, failed: 0, script: 0, ms: 0 }
+  const todo: { si: number; input: string; key: string }[] = []
+  for (const [si, bs] of byStretch) {
+    const input = floorInput(bs)
+    const key = hashText(`floor|${by}|${FLOOR_VERSION}|${input}`)
+    const hit = by === 'script' ? undefined : await cacheGet($, s.cache, key, Date.now())
+    if (hit !== undefined) {
+      floor[si] = hit.line
+      stats.cached++
+      continue
+    }
+    floor[si] = scriptFloorLine(bs) || undefined
+    if (by !== 'script' && write) todo.push({ si, input, key })
+  }
+  todo.sort((a, b) => b.si - a.si)
+  if (by !== 'script' && todo.length > 0) {
+    const complete = completeFn($, SUMMARY_MODEL[by], deadline)
+    await pool(todo.map(t => async () => {
+      if (deadline !== undefined && Date.now() > deadline) return
+      const r = await complete({ system: FLOOR_SYS, prompt: t.input, maxTokens: 4000 })
+      const line = r.text === undefined ? '' : cleanFloorLine(r.text)
+      if (!line) {
+        stats.failed++
+        return
+      }
+      floor[t.si] = line
+      stats.written++
+      try {
+        await cachePut($, s.cache, t.key, { light: line, heavy: line, line }, by, Date.now())
+      } catch {
+        // memory copy is kept even when the disk write fails
+      }
+    }), 2)
+  }
+  stats.script = stats.stretches - stats.cached - stats.written
+  stats.ms = Date.now() - t0
+  return { floor, stats }
+}
+
+/** Summarises blocks with the configured model and stores the results. */
+async function summarizeBlocks($: EngineInterface, s: Sess, blocks: readonly Block[], deadline: number | undefined): Promise<SumStats & { blocks: number; standIns: number; ms: number }> {
+  const t0 = Date.now()
+  const by = s.cfg.summarizer
+  if (by === 'script' || blocks.length === 0) return { ...newStats(), blocks: 0, standIns: 0, ms: 0 }
+  const byId = new Map(blocks.map(b => [keyOf(s, b), b] as const))
+  const items = blocks.map(b => ({ id: keyOf(s, b), raw: blockRaw(b) ?? '', s4: b.s4, known: s.partial.get(keyOf(s, b)) }))
+  const complete = completeFn($, SUMMARY_MODEL[by], deadline)
   const out = await summarizeWithModel(items, complete, { concurrency: 3, isExpired: () => deadline !== undefined && Date.now() > deadline })
   let standIns = 0
   for (const [id, t] of out.done) {
@@ -336,6 +397,10 @@ export async function prepare($: EngineInterface, s: Sess, reason: string): Prom
         if (todo.length > 0) {
           const r = await summarizeBlocks($, s, todo, undefined)
           await log($, s, { event: 'prepare', reason, contextTokens: lv.tokens, point, sessionBlocks: blocks.length, parseMs, ...r })
+        }
+        if (blocks.length > 0) {
+          const f = await stretchFloor($, s, blocks, (blocks[blocks.length - 1] as Block).stretch, undefined, true)
+          if (f.stats.written + f.stats.failed > 0) await log($, s, { event: 'prepare-floor', reason, ...f.stats })
         }
       }
     }
@@ -518,6 +583,8 @@ async function history($: EngineInterface, e: SessionCompactInput, kept: readonl
   }
   for (let i = 0; i < lbs.length; i++) await fill(i)
 
+  // Floor lines are written alongside the block summaries (both stop at the deadline).
+  const floorP = stretchFloor($, s, blocks, current, deadline, true)
   const sum = { ...newStats(), blocks: 0, standIns: 0, ms: 0, rounds: 0 }
   for (let round = 0; round < 3; round++) {
     const fit = fitLayout(lbs, layoutBudget, cpt, current)
@@ -545,10 +612,11 @@ async function history($: EngineInterface, e: SessionCompactInput, kept: readonl
     lb.guess = undefined
     standIn.add(i)
   })
-  const fit = fitLayout(lbs, layoutBudget, cpt, current)
+  const fl = await floorP
+  const fit = fitLayout(lbs, layoutBudget, cpt, current, HDR_TIERS, fl.floor)
   // Stand-ins that actually show (a block shown in full needs no summary).
   const standInsUsed = [...standIn].filter(i => fit.assign[i] !== null && fit.assign[i] !== 'S4').length
-  const layout = renderLayout(lbs, fit.assign, current, HDR_TIERS)
+  const layout = renderLayout(lbs, fit.assign, current, HDR_TIERS, fl.floor)
   const text = frame + layout
   const total = Math.floor(text.length / cpt) + tailTokens
   if (total > cfg.budgetTokens || cfg.debugForceFallback === 'overrun') throw new Fallback('overrun', `${total} > ${cfg.budgetTokens}`)
@@ -566,6 +634,7 @@ async function history($: EngineInterface, e: SessionCompactInput, kept: readonl
     keptMessages: kept.length,
     estTotalTokens: total,
     summarizedNow: sum,
+    floor: fl.stats,
     standInsUsed,
     usedKeys: usedKeys.length,
   }
