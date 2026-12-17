@@ -38,12 +38,12 @@ It costs about 9% more usage. Most of that is the Sonnet summaries and having mo
   <img alt="Histogram of what 99 built-in compactions left, median 26k tokens, most between 15k and 40k, one over 100k. better-compaction is marked at up to 45k" src="docs/size-light.svg">
 </picture>
 
-Compaction takes a few seconds, the built-in one takes around 2 min for me. If the plugin fails the full built-in one runs after it, so that one is slow. Turn `skipBuiltinSummary` off if you want Claude Code's full summary ready first every time, then it's as slow as before.
+Compaction usually takes 15 to 35 s for me, the built-in one around 2 min. Worst case is about 2 min too, when hardly anything got summarized in the background first, like an old session you just resumed. It stops waiting after 2 min (`compactWaitSeconds`) and uses short stand-ins for what isn't done. If the plugin fails the full built-in one runs after it, so that one is slow. Turn `skipBuiltinSummary` off if you want Claude Code's full summary ready first every time, then it's as slow as before.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/time-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/time-light.svg">
-  <img alt="Seconds per compaction. Built-in median 114 s, middle half 90 to 156 s, range 51 to 297 s. better-compaction 2.8 s, at most 8 s, in test sessions. better-compaction with skipBuiltinSummary off the same as built-in" src="docs/time-light.svg">
+  <img alt="Seconds per compaction. Built-in median 114 s, middle half 90 to 156 s, range 51 to 297 s. better-compaction median 21 s, middle half 17 to 34 s, range 15 to 125 s, 5 real compactions, the slow one had nothing ready. better-compaction with skipBuiltinSummary off the same as built-in" src="docs/time-light.svg">
 </picture>
 
 <picture>

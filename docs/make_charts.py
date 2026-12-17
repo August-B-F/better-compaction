@@ -151,6 +151,7 @@ def time_chart(t):
     plot_w = W - left - right
     bottom = top + row_h * len(data)
     x_max = 300
+    plot_w -= 50
     xs = lambda v: left + plot_w * v / x_max
     body = x_grid(t, left, plot_w, top - 6, bottom, (0, 60, 120, 180, 240, 300), x_max, lambda v: f'{v} s')
     for i, r in enumerate(data):
@@ -163,7 +164,8 @@ def time_chart(t):
         if q3 > q1:
             body.append(f'<rect x="{xs(q1):.1f}" y="{y - 7:.1f}" width="{xs(q3) - xs(q1):.1f}" height="14" rx="4" fill="{col}"/>')
         body.append(f'<circle cx="{xs(med):.1f}" cy="{y:.1f}" r="6" fill="{t["surface"]}" stroke="{col}" stroke-width="3"/>')
-        body.append(text(t, max(xs(hi), xs(q3)) + 10, y + 4.5, f'{med:.0f} s' if med >= 10 else f'{med:.1f} s', 12.5, 'ink', 600))
+        body.append(text(t, max(xs(hi), xs(q3)) + 10, y + 4.5, f'{med:.0f} s', 12.5, 'ink', 600))
+        body.append(text(t, max(xs(hi), xs(q3)) + 10, y + 19, f'worst {hi:.0f} s', 11.5, 'ink2'))
     body.append(text(t, left, bottom + 38, 'The dot is the median, the thick part the middle half, the line goes from fastest to slowest', 11.5, 'ink2'))
     desc = '; '.join(f"{r['label']} ({r['note']}): median {r['median_s']} s, from {r['min_s']} to {r['max_s']} s" for r in data)
     return frame(t, bottom + 56, 'How long a compaction takes', 'Seconds from the start of the compaction until you can go on', body, desc)
