@@ -531,12 +531,14 @@ function findCut(s: Sess, kept: readonly SessionMessage[]): Cut | undefined {
   return undefined
 }
 
-export function frameText(transcriptPath: string, instructions: string | undefined): string {
+export function frameText(transcriptPath: string, instructions: string | undefined, hasRecall = false): string {
   const lines = [
     MARKER,
     'This session continues from earlier context that was compacted. Below is the earlier part of the session, condensed. The messages after this one are the newest ones from before the compaction, word for word.',
     'Continue from where it left off. Do not acknowledge this summary, do not recap, and do not open with "picking up" or anything like it. Just take the next step, as if nothing happened.',
-    `If you need exact details that were cut (full tool output, file contents, long messages), read the full transcript at: ${transcriptPath}`,
+    hasRecall
+      ? `If you need exact details that were cut (wording, numbers, decisions, when something happened), search them with the recall tool; full tool output is in the transcript at: ${transcriptPath}`
+      : `If you need exact details that were cut (full tool output, file contents, long messages), read the full transcript at: ${transcriptPath}`,
   ]
   if (instructions && instructions.trim()) lines.push(`The compaction was asked to keep in mind: ${instructions.trim()}`)
   lines.push('', '=== EARLIER IN THIS SESSION (compacted) ===')
@@ -603,7 +605,7 @@ async function history($: EngineInterface, e: SessionCompactInput, kept: readonl
   if (cut === undefined) throw new Fallback('cut-not-found')
 
   const tailTokens = Math.floor(keptChars(kept) / cpt) + 60
-  const frame = frameText(s.tx?.path ?? '', e.instructions)
+  const frame = frameText(s.tx?.path ?? '', e.instructions, s.cfg.recall)
   const layoutBudget = cfg.budgetTokens - tailTokens - Math.floor(frame.length / cpt)
   if (layoutBudget < MIN_LAYOUT_TOKENS) throw new Fallback('tail-too-big', `${tailTokens} tokens kept`)
 

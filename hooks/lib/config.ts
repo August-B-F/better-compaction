@@ -24,6 +24,8 @@ export type Config = {
   bashTrimChars: number
   cacheDir: string
   retentionDays: number
+  /** The recall tool: search every earlier conversation on this machine. */
+  recall: boolean
   /** Test switch: make a compaction fail at a chosen step (never set this in normal use). */
   debugForceFallback: string
 }
@@ -53,6 +55,7 @@ export const DEFAULTS: Config = {
   bashTrimChars: 10000,
   cacheDir: '',
   retentionDays: 30,
+  recall: true,
   debugForceFallback: 'off',
 }
 
@@ -90,6 +93,7 @@ export function readConfig(options: Readonly<Record<string, unknown>> | undefine
     bashTrimChars: Math.round(num(o.bashTrimChars, DEFAULTS.bashTrimChars, 2000, 1000000)),
     cacheDir: typeof o.cacheDir === 'string' ? o.cacheDir.trim() : '',
     retentionDays: num(o.retentionDays, DEFAULTS.retentionDays, 1, 3650),
+    recall: bool(o.recall, DEFAULTS.recall),
     debugForceFallback: oneOf(o.debugForceFallback, FORCE_STEPS, 'off'),
   }
 }

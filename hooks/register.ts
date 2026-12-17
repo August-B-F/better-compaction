@@ -3,13 +3,59 @@
 //   session.append       put the rebuilt history into Claude Code's summary row as it is stored
 //   session.state idle   prepare summaries, then compact at a natural break when the context is nearly full
 //   classic.PostToolUse  trim oversized Bash output (full output saved to a file); nudge background prep
-//   session.start        daily cleanup of old cache files, prep for a resumed session
+//   session.start        daily cleanup of old cache files, prep for a resumed session, the recall tool
+//   tool.call recall     search every earlier conversation (index in <data>/recall, built in the background);
+//                        answered at tool.call, so this read-only search asks no permission
 
 import type { EngineInterface, Register, Timer } from 'claude-code'
 import { fullOutputFile, trimBashOutput } from './lib/bashtrim'
 import { joinPath } from './lib/cache'
 import { readConfig } from './lib/config'
 import { assembleSkip, compactHook, log, maybeCleanup, newSess, onIdle, prepare, setUp, takeSwap, type Sess } from './lib/engine'
+import { engineFs, projectsDirOf, recall, RECALL_DESCRIPTION, RECALL_SCHEMA, RECALL_TOOL, updateIndex, type RecallInput } from './lib/recall'
+
+const RECALL_FULL = `mcp__better-compaction__${RECALL_TOOL}`
+
+/** Where the recall index lives and which transcripts it reads. */
+type RecallState = { isBuilding: boolean; isComplete: boolean; filesLeft: number; lastBuild: number }
+
+async function recallPaths($: EngineInterface, s: Sess): Promise<{ dir: string; projects: string; own: string } | undefined> {
+  await setUp($, s)
+  if (s.root === undefined) return undefined
+  const own = (await $.session.info()).transcriptPath
+  if (!own) return undefined
+  return { dir: joinPath(s.root, 'recall'), projects: projectsDirOf(own), own }
+}
+
+/** Builds the index in 20 s slices, 5 s apart (a minute while another session holds the lock), until all is read. */
+function buildIndex($: EngineInterface, s: Sess, rs: RecallState): void {
+  if (rs.isBuilding) return
+  rs.isBuilding = true
+  rs.lastBuild = Date.now()
+  const step = async (): Promise<void> => {
+    try {
+      const where = await recallPaths($, s)
+      if (where === undefined) {
+        rs.isBuilding = false
+        return
+      }
+      const u = await updateIndex(engineFs($), where.dir, where.projects, { maxMs: 20000 })
+      if (!u.isLocked) rs.filesLeft = u.filesLeft
+      if (u.isDone) {
+        rs.isComplete = true
+        rs.isBuilding = false
+        return
+      }
+      $.clock.after(u.isLocked ? 60000 : 5000, () => void step())
+    } catch (err) {
+      rs.isBuilding = false
+      await log($, s, { event: 'recall-index-error', error: err instanceof Error ? err.message : String(err) })
+    }
+  }
+  void step()
+}
+
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() !== '' ? v : undefined)
 
 const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
 
@@ -37,8 +83,16 @@ function watchSwap($: EngineInterface, s: Sess): void {
 export const register: Register = (on, options) => {
   const s = newSess(readConfig(options))
 
+  const rs: RecallState = { isBuilding: false, isComplete: false, filesLeft: -1, lastBuild: 0 }
+
   on('session.start', async ($, e, next) => {
     const r = await next(e)
+    if (s.cfg.recall) {
+      await $.tool
+        .register({ name: RECALL_TOOL, description: RECALL_DESCRIPTION, inputSchema: RECALL_SCHEMA, isDeferred: false, isReadOnly: true, isConcurrencySafe: true })
+        .catch(() => undefined)
+      $.clock.after(10000, () => buildIndex($, s, rs))
+    }
     if (s.cfg.enabled) {
       $.clock.after(3000, () => {
         void (async () => {
@@ -96,6 +150,19 @@ export const register: Register = (on, options) => {
     return next({ ...e, message: { ...e.message, content: [{ type: 'text', text: to }] } })
   }).catch(($, e, next) => next(e))
 
+  on('tool.call', { tool: RECALL_FULL }, async ($, e) => {
+    const where = await recallPaths($, s)
+    if (where === undefined) return { deny: 'recall has no data folder or transcript path in this session' }
+    // This session's newest messages first, quickly; the rest comes from the background build.
+    await updateIndex(engineFs($), where.dir, where.projects, { maxMs: 3000, only: where.own }).catch(() => undefined)
+    const a = e as unknown as Record<string, unknown>
+    const input: RecallInput = { query: str(a.query), since: str(a.since), until: str(a.until), who: str(a.who), scope: str(a.scope), open: str(a.open) }
+    const status = rs.isComplete ? '' : `(The index is still being built${rs.filesLeft > 0 ? `, ${rs.filesLeft} transcript(s) left` : ''}, so some older sessions may be missing.)`
+    const text = await recall(engineFs($), where.dir, input, s.sessionId, status)
+    if (!rs.isComplete && !rs.isBuilding) buildIndex($, s, rs)
+    return { result: text }
+  })
+
   let idleTimer: Timer | undefined
   on('session.state', async ($, e, next) => {
     const r = await next(e)
@@ -103,6 +170,7 @@ export const register: Register = (on, options) => {
       idleTimer?.cancel()
       idleTimer = $.clock.after(1500, () => void onIdle($, s))
     }
+    if (e.status === 'idle' && s.cfg.recall && Date.now() - rs.lastBuild > 300000) buildIndex($, s, rs)
     return r
   })
 

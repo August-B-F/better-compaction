@@ -82,9 +82,12 @@ Tested on Claude Code 2.1.348, headless on Windows. Haven't tried it in VS Code 
 | `charsPerToken` | 2.4 | for size estimates |
 | `cacheDir` | empty | where summaries and logs go, empty = the plugin's data folder |
 | `retentionDays` | 30 | delete cached stuff not used for this long |
+| `recall` | on | gives Claude a tool to search all your old chats |
 | `debugForceFallback` | off | makes compaction fail on purpose, for testing |
 
-Summaries stay on your machine and get deleted after 30 days unused. No telemetry, the only calls are Claude Code's own model calls on your account.
+There's also a recall tool. Claude can search every earlier chat on your machine by words or dates and read around a hit, so stuff from a month ago is a search away instead of gone. It builds its own small index in the background and only reads Claude Code's transcripts, never changes them.
+
+Summaries and the index stay on your machine. Summaries get deleted after 30 days unused. No telemetry, the only calls are Claude Code's own model calls on your account.
 
 ## uninstall
 

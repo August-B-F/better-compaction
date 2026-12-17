@@ -1,6 +1,6 @@
 {
   "name": "better-compaction",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Changes what Claude keeps when it auto-compacts. Recent chat stays word for word, older stuff gets squeezed more the older it is. Falls back to the built-in compaction on any error.",
   "author": { "name": "August-B-F" },
   "homepage": "https://github.com/August-B-F/better-compaction",
@@ -21,6 +21,7 @@
     "bashTrim": { "type": "boolean", "title": "Trim long Bash output", "description": "Show the model the start, error lines and end of long Bash output. The full output is saved to a file whose path is included.", "default": true },
     "bashTrimChars": { "type": "number", "title": "Trim Bash output above (characters)", "description": "Bash output longer than this (stdout plus stderr) is trimmed to about 60% of it.", "default": 10000 },
     "cacheDir": { "type": "string", "title": "Cache folder", "description": "Where summaries, logs and saved Bash output go. Empty means the plugin's data folder under your Claude config folder.", "default": "" },
+    "recall": { "type": "boolean", "title": "Recall tool", "description": "Gives Claude a tool to search all your earlier conversations on this machine by words and dates, and read around a hit. The index is built in the background from Claude Code's transcripts, which are only read.", "default": true },
     "retentionDays": { "type": "number", "title": "Keep cached files for (days)", "description": "Cached summaries, logs and saved Bash output not used for this long are deleted.", "default": 30 },
     "debugForceFallback": { "type": "string", "title": "Test switch: force a fallback", "description": "For testing only. Makes compaction fail at the chosen step so the built-in result is used.", "default": "off", "options": ["off", "prepare", "layout", "timeout", "overrun", "throw-after-core"] }
   }

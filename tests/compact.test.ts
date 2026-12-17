@@ -59,7 +59,7 @@ describe('compaction', () => {
     expect(first.text).toContain('=== EARLIER IN THIS SESSION (compacted) ===')
     expect(first.text).toContain('(summary) ---\nLIGHT summary of block')
     expect(first.text).toContain('(cleaned log: user and assistant text verbatim, tool output as stubs) ---')
-    expect(first.text).toContain(`read the full transcript at: ${TPATH}`)
+    expect(first.text).toContain(`transcript at: ${TPATH}`)
     expect(first.text).not.toContain('CORE SUMMARY')
     // Request 1 is old: one-line or short, with the user's words kept.
     expect(first.text).toContain('USER (verbatim): Request 1: please handle item 1.')

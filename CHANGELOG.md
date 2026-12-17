@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.7
+
+- New recall tool. Claude can search all your earlier chats on this machine by words and dates, and open the part around a hit. The index is built in the background, in small slices so it never holds anything up, and only reads Claude Code's transcripts. A forked session's copied messages show once. Turn it off with the `recall` setting.
+
 ## 0.1.6
 
 - The rebuilt history now goes into Claude Code's own summary row instead of a message of its own. So the chat shows the normal collapsed "Compacted" line again, not a big user bubble with the whole history in it. Claude still reads the full rebuilt history. If that row ever doesn't come through you get a toast and Claude Code's own summary is used.

@@ -153,9 +153,23 @@ export function world(on: On, o: WorldOptions = {}): World {
     }
     return { value: t }
   })
+  const versions = new Map<string, number>()
   on('fs.write', (_, e) => {
-    files.set(norm(e.path), e.text)
-    return { value: undefined }
+    const k = norm(e.path)
+    const v = files.has(k) ? (versions.get(k) ?? 1) : 0
+    if (e.ifVersion !== undefined && e.ifVersion !== v) return { value: { isSet: false, version: v } }
+    files.set(k, e.text)
+    versions.set(k, v + 1)
+    return { value: e.ifVersion !== undefined ? { isSet: true, version: v + 1 } : undefined }
+  })
+  on('fs.remove', (_, e) => {
+    const k = norm(e.path)
+    if (!files.has(k)) return e.ifVersion !== undefined ? { value: { isDeleted: e.ifVersion === 0, version: 0 } } : { deny: `remove ${e.path} failed: ENOENT` }
+    const v = versions.get(k) ?? 1
+    if (e.ifVersion !== undefined && e.ifVersion !== v) return { value: { isDeleted: false, version: v } }
+    files.delete(k)
+    versions.delete(k)
+    return { value: e.ifVersion !== undefined ? { isDeleted: true, version: 0 } : undefined }
   })
   on('fs.list', (_, e) => {
     const pre = norm(e.path).replace(/\/+$/, '') + '/'
@@ -164,7 +178,8 @@ export function world(on: On, o: WorldOptions = {}): World {
       if (!k.startsWith(pre)) continue
       const rest = k.slice(pre.length)
       const name = rest.split('/')[0] as string
-      seen.set(name, { name, kind: rest.includes('/') ? 'dir' : 'file', size: 1, mtimeMs: 1, isLink: false })
+      const isDir = rest.includes('/')
+      seen.set(name, { name, kind: isDir ? 'dir' : 'file', size: isDir ? 0 : utf8(files.get(k) as string).length, mtimeMs: 1, isLink: false })
     }
     if (seen.size === 0) return { deny: `list ${e.path} failed: ENOENT` }
     return { value: [...seen.values()] }
