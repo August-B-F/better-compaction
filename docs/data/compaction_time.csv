@@ -1,4 +1,4 @@
 label,note,color,min_s,p25_s,median_s,p75_s,max_s
 Built-in compaction,93 real ones (6 precomputed took 0 s),builtin,50.7,89.6,113.8,155.6,296.6
-better-compaction,"5 real ones, the slow one had nothing ready",better,15.0,16.7,20.6,33.6,125.3
+better-compaction,"5 real ones, the 2 slow ones had a lot missing",better,2.1,3.8,4.0,33.6,125.3
 skipBuiltinSummary off,waits for the built-in summary + 2 to 5 ms,better,50.7,89.6,113.8,155.6,296.6

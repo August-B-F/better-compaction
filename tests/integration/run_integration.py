@@ -24,7 +24,8 @@ Isolation
   (create one with `claude setup-token`); it is passed to the child process only.
 
 Usage
-  python tests/integration/run_integration.py --claude /path/to/claude --work /tmp/bc-it [--only main]
+  python tests/integration/run_integration.py --claude /path/to/claude --work /tmp/bc-it [--only main] [--compact-wait 120]
+  (--compact-wait sets compactWaitSeconds in every session; left out, the plugin's default is used)
 
 Cost: a few dollars of Haiku and Sonnet usage at most (Haiku drives the sessions).
 """
@@ -54,6 +55,7 @@ FACTS = {
     8: ('the region is eu-north-1', 'eu-north-1'),
     9: ('the logo color is teal', 'teal'),
 }
+EXTRA_OPTIONS: dict = {}
 STRETCH_OF = {1: 1, 2: 1, 3: 1, 4: 1, 5: 2, 6: 2, 7: 2, 8: 3, 9: 3}
 WORDS = ('alpha beta gamma delta river stone cloud paper window garden signal orbit copper meadow lantern '
          'harbor quiet amber thistle falcon marble cedar breeze canyon ember willow pixel vector'.split())
@@ -100,6 +102,7 @@ class Session:
         os.makedirs(self.run, exist_ok=True)
         self.config = os.path.join(work, 'config')
         os.makedirs(self.config, exist_ok=True)
+        options = {**options, **EXTRA_OPTIONS}
         settings = {'pluginConfigs': {f'{NAME}@inline': {'options': options}, NAME: {'options': options}}}
         json.dump(settings, open(os.path.join(self.config, 'settings.json'), 'w', encoding='utf-8'), indent=1)
         self.proj = proj or setup_project(work, name)
@@ -313,7 +316,8 @@ def run_main(args) -> dict:
     res['bash_saved_files'] = len(glob.glob(os.path.join(args.work, 'config', '**', 'bash-output', '**', '*.txt'), recursive=True))
     res['tiers_per_compaction'] = [r.get('tiers') for r in log if r.get('event') == 'compact']
     res['all_compactions'] = [boundary_info(e) for e in s.events if e.get('type') == 'system' and e.get('subtype') == 'compact_boundary']
-    res['plugin_compactions'] = [{k: r.get(k) for k in ('trigger', 'ms', 'coreMs', 'estTotalTokens', 'tiers')} for r in log if r.get('event') == 'compact']
+    res['plugin_compactions'] = [{k: r.get(k) for k in ('trigger', 'ms', 'coreMs', 'estTotalTokens', 'tiers', 'standInsUsed', 'catchUp')} for r in log if r.get('event') == 'compact']
+    res['catch_up'] = [{k: r.get(k) for k in ('queuedBlocks', 'queuedFloors', 'blocks', 'standIns', 'floorsWritten', 'floorsFailed', 'ms')} for r in log if r.get('event') == 'catch-up']
     res['readds_after_last_boundary'] = readds(rows)
     data = glob.glob(os.path.join(s.config, 'plugins', 'data', '*'))
     res['cache_files'] = len(glob.glob(os.path.join(data[0], 'summaries', '*', '*.json'))) if data else 0
@@ -417,7 +421,8 @@ def run_skip(args) -> dict:
         'marker_skill': 'MARKER-SKILL-BODY' in ans,
         'history_message_starts': [h[:30] for h in history_message(rows)],
         'readds_after_last_boundary': readds(rows),
-        'plugin_compactions': [{k: r.get(k) for k in ('mode', 'trigger', 'ms', 'coreMs', 'tailMessages', 'estTotalTokens', 'tiers')} for r in log if r.get('event') == 'compact'],
+        'plugin_compactions': [{k: r.get(k) for k in ('mode', 'trigger', 'ms', 'coreMs', 'tailMessages', 'estTotalTokens', 'tiers', 'standInsUsed', 'catchUp')} for r in log if r.get('event') == 'compact'],
+        'catch_up': [{k: r.get(k) for k in ('queuedBlocks', 'queuedFloors', 'blocks', 'standIns', 'floorsWritten', 'floorsFailed', 'ms')} for r in log if r.get('event') == 'catch-up'],
         'plugin_errors': [r for r in log if r.get('event') == 'fallback'],
     })
     res['fallback'] = {}
@@ -462,7 +467,10 @@ def main():
     ap.add_argument('--work', required=True, help='scratch folder (an isolated CLAUDE_CONFIG_DIR is made inside)')
     ap.add_argument('--summarizer', default='sonnet', choices=['sonnet', 'haiku', 'script'])
     ap.add_argument('--only', choices=['main', 'fallback', 'resume', 'auto', 'skip'], action='append')
+    ap.add_argument('--compact-wait', type=int, help='compactWaitSeconds for every session (default: the plugin default)')
     args = ap.parse_args()
+    if args.compact_wait is not None:
+        EXTRA_OPTIONS['compactWaitSeconds'] = args.compact_wait
     os.makedirs(args.work, exist_ok=True)
     only = set(args.only or ['main', 'fallback', 'resume', 'auto', 'skip'])
     out: dict = {}

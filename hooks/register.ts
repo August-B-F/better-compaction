@@ -11,7 +11,7 @@ import type { EngineInterface, Register, Timer } from 'claude-code'
 import { fullOutputFile, trimBashOutput } from './lib/bashtrim'
 import { joinPath } from './lib/cache'
 import { readConfig } from './lib/config'
-import { assembleSkip, compactHook, log, maybeCleanup, newSess, onIdle, prepare, setUp, takeSwap, type Sess } from './lib/engine'
+import { assembleSkip, compactHook, kickCatchUp, log, maybeCleanup, newSess, onIdle, prepare, setUp, takeSwap, type Sess } from './lib/engine'
 import { engineFs, projectsDirOf, recall, RECALL_DESCRIPTION, RECALL_SCHEMA, RECALL_TOOL, updateIndex, type RecallInput } from './lib/recall'
 
 const RECALL_FULL = `mcp__better-compaction__${RECALL_TOOL}`
@@ -130,6 +130,7 @@ export const register: Register = (on, options) => {
           try {
             const r = assembleSkip(pending, tailOnly, s)
             watchSwap($, s)
+            kickCatchUp($, s)
             return r
           } catch {
             return tailOnly

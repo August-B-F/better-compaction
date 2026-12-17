@@ -130,6 +130,13 @@ describe('floor lines', () => {
     expect(line.split(' ').length <= 46).toBe(true)
   })
 
+  test('a stretch with no typed request gets a script line from its replies, so no older stretch is left without one', () => {
+    const bs = [toBlock([assistantEvent('a1', 'The merge finished cleanly. All 40 tests pass.')], 0, true), toBlock([assistantEvent('a2', 'Agent two reported back with the numbers for the run.')], 0, true)]
+    expect(scriptFloorLine(bs)).toBe('Replies: The merge finished cleanly.; Agent two reported back with the numbers for')
+    expect(scriptFloorLine([toBlock([toolUseEvent('a3', 't1', 'Bash', { command: 'ls' })], 0, true)])).toBe('Replies: [tools used: Bash | touched: ls]')
+    expect(scriptFloorLine([])).toBe('')
+  })
+
   test("the model's input has each request and the reply's first sentence; the answer becomes one line", () => {
     const input = floorInput([blk('Fix the build.', 'The build works again. Two tests were stale.')])
     expect(input).toBe('REQUEST: Fix the build.\nREPLY: The build works again.')

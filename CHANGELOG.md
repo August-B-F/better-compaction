@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.8
+
+- A compaction doesn't wait for Sonnet anymore when only one summary or stretch line is missing. That one gets a quick script version and Sonnet writes the real one right after, so the next compaction has it. For 3 of my last 5 compactions that's 2 to 4 s instead of 15 to 21 s. The other 2 had a lot missing and still wait like before, up to `compactWaitSeconds`. I ran the recall quiz on it first. Not waiting for one missing summary scored the same as waiting (0.2 points lower, that's noise), not waiting for seven lost 2 points overall and 11 on the oldest part. So it only skips the wait for one. The new `quickCompactMax` setting changes that number, 0 waits every time like 0.1.7.
+- It also waits when the script version is so long it would push old blocks out.
+- A stretch where you never typed anything, only tool runs, gets a script line from the replies now, so every older stretch has a line.
+
 ## 0.1.7
 
 - New recall tool. Claude can search all your earlier chats on this machine by words and dates, and open the part around a hit. The index is built in the background, in small slices so it never holds anything up, and only reads Claude Code's transcripts. A forked session's copied messages show once. Turn it off with the `recall` setting.

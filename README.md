@@ -7,7 +7,7 @@ I hate the built-in compaction, Claude basically turns into a new agent after it
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/recall-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/recall-light.svg">
-  <img alt="Share of quiz questions answered right after a compaction. Built-in compaction 50%, better-compaction 77%, no compaction (full history) 94%" src="docs/recall-light.svg">
+  <img alt="Share of quiz questions answered right after a compaction. Built-in compaction 51%, better-compaction 77%, no compaction (full history) 93%" src="docs/recall-light.svg">
 </picture>
 
 ## how it works
@@ -19,13 +19,13 @@ It also compacts when you're idle and close to the limit instead of in the middl
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/by-type-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/by-type-light.svg">
-  <img alt="Recall by kind of question, built-in vs better-compaction. Facts 52 vs 79, your rules 65 vs 72, decisions 30 vs 79, failed attempts 39 vs 73, open tasks 58 vs 80, current step 71 vs 83" src="docs/by-type-light.svg">
+  <img alt="Recall by kind of question, built-in vs better-compaction. Facts 53 vs 78, your rules 67 vs 80, decisions 29 vs 77, failed attempts 38 vs 66, open tasks 54 vs 78, current step 76 vs 90" src="docs/by-type-light.svg">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/by-age-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/by-age-light.svg">
-  <img alt="Recall by how old the info is, built-in vs better-compaction. Oldest third of the stretch 40 vs 76, middle third 60 vs 84, newest third 69 vs 84, one compaction earlier 12 vs 58, two compactions earlier 10 vs 49" src="docs/by-age-light.svg">
+  <img alt="Recall by how old the info is, built-in vs better-compaction. Oldest third of the stretch 40 vs 73, middle third 57 vs 82, newest third 69 vs 85, one compaction earlier 14 vs 65, two compactions earlier 11 vs 53" src="docs/by-age-light.svg">
 </picture>
 
 ## cost and speed
@@ -38,12 +38,12 @@ It costs about 9% more usage. Most of that is the Sonnet summaries and having mo
   <img alt="Histogram of what 99 built-in compactions left, median 26k tokens, most between 15k and 40k, one over 100k. better-compaction is marked at up to 45k" src="docs/size-light.svg">
 </picture>
 
-Compaction usually takes 15 to 35 s for me, the built-in one around 2 min. Worst case is about 2 min too, when hardly anything got summarized in the background first, like an old session you just resumed. It stops waiting after 2 min (`compactWaitSeconds`) and uses short stand-ins for what isn't done. If the plugin fails the full built-in one runs after it, so that one is slow. Turn `skipBuiltinSummary` off if you want Claude Code's full summary ready first every time, then it's as slow as before.
+Compaction usually takes 2 to 4 s for me, the built-in one around 2 min. If one summary isn't written yet it doesn't wait for it, it puts in a quick script version and Sonnet writes the real one right after. Not waiting for one didn't change the quiz score, not waiting for seven did, so if more is missing it waits like before. That happens when you compact early, before the background summaries got going, or in an old session you just resumed. For me those took 34 s and 2 min. It stops waiting after 2 min (`compactWaitSeconds`) and uses short stand-ins for what isn't done. If the plugin fails the full built-in one runs after it, so that one is slow. Turn `skipBuiltinSummary` off if you want Claude Code's full summary ready first every time, then it's as slow as before.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/time-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/time-light.svg">
-  <img alt="Seconds per compaction. Built-in median 114 s, middle half 90 to 156 s, range 51 to 297 s. better-compaction median 21 s, middle half 17 to 34 s, range 15 to 125 s, 5 real compactions, the slow one had nothing ready. better-compaction with skipBuiltinSummary off the same as built-in" src="docs/time-light.svg">
+  <img alt="Seconds per compaction. Built-in median 114 s, middle half 90 to 156 s, range 51 to 297 s. better-compaction median 4 s, middle half 4 to 34 s, range 2 to 125 s, 5 real compactions, the 2 slow ones had a lot missing. better-compaction with skipBuiltinSummary off the same as built-in" src="docs/time-light.svg">
 </picture>
 
 <picture>
@@ -62,7 +62,7 @@ The numbers behind the charts are in [docs/data](docs/data) and `python docs/mak
 
 The VS Code extension uses the same config so that covers it too. For `claude -p` or Docker run `claude plugin install better-compaction --marketplace August-B-F/better-compaction` in the image, or use `--plugin-dir`.
 
-Tested on Claude Code 2.1.348, headless on Windows. Haven't tried it in VS Code or the desktop app yet.
+I use it daily in VS Code on Windows, and it runs headless in Docker on Linux too. Tested on Claude Code 2.1.348. Haven't tried the desktop app yet.
 
 ## settings
 
@@ -76,7 +76,8 @@ Tested on Claude Code 2.1.348, headless on Windows. Haven't tried it in VS Code 
 | `naturalBreakPercent` | 90 | how near |
 | `prepareInBackground` | on | write summaries in the background |
 | `prepareFromPercent` | 50 | start writing them at this % of the limit |
-| `compactWaitSeconds` | 120 | max wait for missing summaries |
+| `compactWaitSeconds` | 120 | max wait for missing summaries, 0 = never wait |
+| `quickCompactMax` | 1 | up to this many missing summaries it doesn't wait for, 0 = always wait |
 | `bashTrim` | on | trim long Bash output, full output goes to a file |
 | `bashTrimChars` | 10000 | trim above this many characters |
 | `charsPerToken` | 2.4 | for size estimates |
@@ -87,7 +88,15 @@ Tested on Claude Code 2.1.348, headless on Windows. Haven't tried it in VS Code 
 
 There's also a recall tool. Claude can search every earlier chat on your machine by words or dates and read around a hit, so stuff from a month ago is a search away instead of gone. It builds its own small index in the background and only reads Claude Code's transcripts, never changes them.
 
-Summaries and the index stay on your machine. Summaries get deleted after 30 days unused. No telemetry, the only calls are Claude Code's own model calls on your account.
+## what it reads, writes and sends
+
+It reads your Claude Code transcripts, the current one for compaction and all of them for the recall index. It never changes them.
+
+It writes summaries, the recall index, its logs and full copies of trimmed Bash output to its data folder, `plugins/data/` in your Claude config folder unless you set `cacheDir`. Stuff not used for `retentionDays` gets deleted.
+
+To write summaries it sends chunks of your chat to Sonnet, or Haiku if you pick that, through Claude Code's own model calls on your account. Nothing goes anywhere else. No telemetry, no servers of its own.
+
+It changes what Claude sees in two spots, the history after a compaction and long Bash output when `bashTrim` is on. It doesn't touch your settings or permissions.
 
 ## uninstall
 

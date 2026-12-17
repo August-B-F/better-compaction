@@ -13,8 +13,17 @@ export type Config = {
   naturalBreakPercent: number
   prepareInBackground: boolean
   prepareFromPercent: number
-  /** How long a compaction may wait for missing summaries before using stand-ins. */
+  /**
+   * How long a compaction may wait for the model to write missing summaries, when more than
+   * quickCompactMax are missing. 0 never waits. What isn't ready shows as script text and the model
+   * writes it right after the compaction.
+   */
   compactWaitSeconds: number
+  /**
+   * Up to this many missing block summaries (and, separately, stretch lines) a compaction doesn't wait:
+   * they show as script text for now. 0 waits whenever anything is missing, as before 0.1.8.
+   */
+  quickCompactMax: number
   /**
    * Skip Claude Code's own full summary: it only runs over the newest messages (for what it re-adds
    * after a compaction), and in full only when better-compaction fails.
@@ -50,6 +59,7 @@ export const DEFAULTS: Config = {
   prepareInBackground: true,
   prepareFromPercent: 50,
   compactWaitSeconds: 120,
+  quickCompactMax: 1,
   skipBuiltinSummary: true,
   bashTrim: true,
   bashTrimChars: 10000,
@@ -87,7 +97,8 @@ export function readConfig(options: Readonly<Record<string, unknown>> | undefine
     naturalBreakPercent: num(o.naturalBreakPercent, DEFAULTS.naturalBreakPercent, 10, 100),
     prepareInBackground: bool(o.prepareInBackground, DEFAULTS.prepareInBackground),
     prepareFromPercent: num(o.prepareFromPercent, DEFAULTS.prepareFromPercent, 0, 100),
-    compactWaitSeconds: num(o.compactWaitSeconds, DEFAULTS.compactWaitSeconds, 10, 600),
+    compactWaitSeconds: num(o.compactWaitSeconds, DEFAULTS.compactWaitSeconds, 0, 600),
+    quickCompactMax: Math.round(num(o.quickCompactMax, DEFAULTS.quickCompactMax, 0, 1000)),
     skipBuiltinSummary: bool(o.skipBuiltinSummary, DEFAULTS.skipBuiltinSummary),
     bashTrim: bool(o.bashTrim, DEFAULTS.bashTrim),
     bashTrimChars: Math.round(num(o.bashTrimChars, DEFAULTS.bashTrimChars, 2000, 1000000)),

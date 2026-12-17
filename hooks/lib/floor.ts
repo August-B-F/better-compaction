@@ -32,11 +32,17 @@ export function floorInput(bs: readonly Block[]): string {
     .join('\n\n')
 }
 
-/** The floor line without a model: the start of each request, cut to 45 words. */
+/**
+ * The floor line without a model: the start of each request, cut to 45 words. A stretch with no typed
+ * request (only background notices or kept messages) lists the start of its replies instead, so every
+ * older stretch gets a line.
+ */
 export function scriptFloorLine(bs: readonly Block[]): string {
   const asks = bs.map(userWords).filter(Boolean).map(u => firstWords(u, 8))
-  if (asks.length === 0) return ''
-  const all = 'Requests: ' + asks.join('; ')
+  const all = asks.length > 0
+    ? 'Requests: ' + asks.join('; ')
+    : 'Replies: ' + bs.map(b => scriptTiers(b.events).line).filter(l => l && l !== '(no reply text)').map(l => firstWords(l, 8)).join('; ')
+  if (all === 'Replies: ') return ''
   const cut = firstWords(all, 45)
   return cut.length < all.length ? cut + ' ...' : all
 }

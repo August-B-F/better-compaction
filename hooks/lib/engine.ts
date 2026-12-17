@@ -45,7 +45,14 @@ export type Sess = {
   pendingSkip: PendingSkip | undefined
   /** The rebuilt history waiting to go into Claude Code's summary row as it is stored (see summaryRow). */
   swap: Swap | undefined
+  /** What a compaction showed as script text, for the model to write in the background right after it. */
+  catchUp: CatchUp
 }
+
+/** Blocks (by cache key) and floor lines (cache key -> model input) still to be written by the model. */
+export type CatchUp = { blocks: Map<string, Block>; floors: Map<string, string> }
+
+const newCatchUp = (): CatchUp => ({ blocks: new Map(), floors: new Map() })
 
 export type Swap = { from: string; to: string; at: number }
 
@@ -69,6 +76,7 @@ export function newSess(cfg: Config): Sess {
     nb: { lastAt: 0, lastTokens: 0 },
     pendingSkip: undefined,
     swap: undefined,
+    catchUp: newCatchUp(),
   }
 }
 
@@ -264,11 +272,50 @@ function completeFn($: EngineInterface, model: string, deadline: number | undefi
 
 export type FloorStats = { stretches: number; cached: number; written: number; failed: number; script: number; ms: number }
 
+type FloorItem = { si: number; input: string; key: string }
+
+/** The model's input for a stretch's floor line and its cache key. */
+function floorKey(s: Sess, bs: readonly Block[]): { input: string; key: string } {
+  const input = floorInput(bs)
+  return { input, key: hashText(`floor|${s.cfg.summarizer}|${FLOOR_VERSION}|${input}`) }
+}
+
+/** Has the model's floor line for these blocks been written already? */
+async function hasFloor($: EngineInterface, s: Sess, bs: readonly Block[]): Promise<boolean> {
+  return (await cacheGet($, s.cache, floorKey(s, bs).key, Date.now())) !== undefined
+}
+
+/** Writes floor lines with the model (2 at a time, until the deadline) and caches them. */
+async function writeFloors($: EngineInterface, s: Sess, items: readonly FloorItem[], deadline: number | undefined, onLine?: (t: FloorItem, line: string) => void): Promise<{ written: number; failed: number }> {
+  const by = s.cfg.summarizer
+  const out = { written: 0, failed: 0 }
+  if (by === 'script' || items.length === 0) return out
+  const complete = completeFn($, SUMMARY_MODEL[by], deadline)
+  await pool(items.map(t => async () => {
+    if (deadline !== undefined && Date.now() > deadline) return
+    const r = await complete({ system: FLOOR_SYS, prompt: t.input, maxTokens: 4000 })
+    const line = r.text === undefined ? '' : cleanFloorLine(r.text)
+    if (!line) {
+      out.failed++
+      return
+    }
+    out.written++
+    onLine?.(t, line)
+    try {
+      await cachePut($, s.cache, t.key, { light: line, heavy: line, line }, by, Date.now())
+    } catch {
+      // memory copy is kept even when the disk write fails
+    }
+  }), 2)
+  return out
+}
+
 /**
  * The floor line of every stretch before `current`: from the cache, else written by the model now
- * (newest first, while time is left; `write` false never calls it), else the script line.
+ * (newest first, while time is left; `write` false never calls it), else the script line. `todo` holds
+ * the stretches still on a script line.
  */
-async function stretchFloor($: EngineInterface, s: Sess, blocks: readonly Block[], current: number, deadline: number | undefined, write: boolean): Promise<{ floor: Floor; stats: FloorStats }> {
+async function stretchFloor($: EngineInterface, s: Sess, blocks: readonly Block[], current: number, deadline: number | undefined, write: boolean): Promise<{ floor: Floor; stats: FloorStats; todo: FloorItem[] }> {
   const t0 = Date.now()
   const by = s.cfg.summarizer
   const byStretch = new Map<number, Block[]>()
@@ -280,10 +327,9 @@ async function stretchFloor($: EngineInterface, s: Sess, blocks: readonly Block[
   }
   const floor: (string | undefined)[] = []
   const stats: FloorStats = { stretches: byStretch.size, cached: 0, written: 0, failed: 0, script: 0, ms: 0 }
-  const todo: { si: number; input: string; key: string }[] = []
+  const todo: FloorItem[] = []
   for (const [si, bs] of byStretch) {
-    const input = floorInput(bs)
-    const key = hashText(`floor|${by}|${FLOOR_VERSION}|${input}`)
+    const { input, key } = floorKey(s, bs)
     const hit = by === 'script' ? undefined : await cacheGet($, s.cache, key, Date.now())
     if (hit !== undefined) {
       floor[si] = hit.line
@@ -291,31 +337,22 @@ async function stretchFloor($: EngineInterface, s: Sess, blocks: readonly Block[
       continue
     }
     floor[si] = scriptFloorLine(bs) || undefined
-    if (by !== 'script' && write) todo.push({ si, input, key })
+    if (by !== 'script') todo.push({ si, input, key })
   }
   todo.sort((a, b) => b.si - a.si)
-  if (by !== 'script' && todo.length > 0) {
-    const complete = completeFn($, SUMMARY_MODEL[by], deadline)
-    await pool(todo.map(t => async () => {
-      if (deadline !== undefined && Date.now() > deadline) return
-      const r = await complete({ system: FLOOR_SYS, prompt: t.input, maxTokens: 4000 })
-      const line = r.text === undefined ? '' : cleanFloorLine(r.text)
-      if (!line) {
-        stats.failed++
-        return
-      }
+  if (write) {
+    const done = new Set<number>()
+    const r = await writeFloors($, s, todo, deadline, (t, line) => {
       floor[t.si] = line
-      stats.written++
-      try {
-        await cachePut($, s.cache, t.key, { light: line, heavy: line, line }, by, Date.now())
-      } catch {
-        // memory copy is kept even when the disk write fails
-      }
-    }), 2)
+      done.add(t.si)
+    })
+    stats.written = r.written
+    stats.failed = r.failed
+    for (let i = todo.length - 1; i >= 0; i--) if (done.has((todo[i] as FloorItem).si)) todo.splice(i, 1)
   }
   stats.script = stats.stretches - stats.cached - stats.written
   stats.ms = Date.now() - t0
-  return { floor, stats }
+  return { floor, stats, todo }
 }
 
 /** Summarises blocks with the configured model and stores the results. */
@@ -327,6 +364,8 @@ async function summarizeBlocks($: EngineInterface, s: Sess, blocks: readonly Blo
   const items = blocks.map(b => ({ id: keyOf(s, b), raw: blockRaw(b) ?? '', s4: b.s4, known: s.partial.get(keyOf(s, b)) }))
   const complete = completeFn($, SUMMARY_MODEL[by], deadline)
   const out = await summarizeWithModel(items, complete, { concurrency: 3, isExpired: () => deadline !== undefined && Date.now() > deadline })
+  // A block cut short by the deadline is not a failed block: it is tried again later, in full.
+  const timedOut = deadline !== undefined && Date.now() > deadline
   let standIns = 0
   for (const [id, t] of out.done) {
     if (t.standIn.length === 0) {
@@ -341,6 +380,7 @@ async function summarizeBlocks($: EngineInterface, s: Sess, blocks: readonly Blo
       const real: Partial<Tiers> = {}
       for (const k of ['light', 'heavy', 'line'] as const) if (!t.standIn.includes(k)) real[k] = t[k]
       if (Object.keys(real).length > 0) s.partial.set(id, real)
+      if (timedOut) continue
       const n = (s.fails.get(id) ?? 0) + 1
       s.fails.set(id, n)
       const b = byId.get(id)
@@ -396,6 +436,33 @@ function dropRaw(s: Sess, blocks: readonly Block[]): void {
   }
 }
 
+const catchUpSize = (s: Sess): number => s.catchUp.blocks.size + s.catchUp.floors.size
+
+/**
+ * Writes what the last compaction showed as script text: the model summaries of those blocks and
+ * the floor lines, so the next compaction has them. Runs whatever the context level.
+ */
+async function runCatchUp($: EngineInterface, s: Sess, reason: string): Promise<void> {
+  if (catchUpSize(s) === 0) return
+  const { blocks, floors } = s.catchUp
+  s.catchUp = newCatchUp()
+  if (s.cfg.summarizer === 'script') return
+  const t0 = Date.now()
+  // Newest first, as at a compaction.
+  const todo = (await missing($, s, [...blocks.values()])).reverse()
+  const r = todo.length > 0 ? await summarizeBlocks($, s, todo, undefined) : undefined
+  const items: FloorItem[] = []
+  for (const [key, input] of floors) if ((await cacheGet($, s.cache, key, Date.now())) === undefined) items.push({ si: 0, input, key })
+  const f = await writeFloors($, s, items, undefined)
+  await log($, s, { event: 'catch-up', reason, queuedBlocks: blocks.size, queuedFloors: floors.size, floorsWritten: f.written, floorsFailed: f.failed, ...(r ?? { blocks: 0 }), ms: Date.now() - t0 })
+}
+
+/** Starts the background catch-up soon, off the compaction's clock. */
+export function kickCatchUp($: EngineInterface, s: Sess, delayMs = 1500): void {
+  if (catchUpSize(s) === 0) return
+  $.clock.after(delayMs, () => void prepare($, s, 'after-compact'))
+}
+
 /** Background work: summarise the finished blocks a coming compaction may need. */
 export async function prepare($: EngineInterface, s: Sess, reason: string): Promise<void> {
   if (s.prep.isRunning || !s.cfg.enabled) return
@@ -410,6 +477,7 @@ export async function prepare($: EngineInterface, s: Sess, reason: string): Prom
     const parseMs = Date.now() - t0
     const readBytes = (s.tx?.offset ?? 0) - before
     if (parseMs > 2000) await log($, s, { event: 'transcript-read', reason, readBytes, ms: parseMs })
+    await runCatchUp($, s, reason)
     const blocks = liveBlocks(s)
     if (s.cfg.summarizer !== 'script' && s.cfg.prepareInBackground) {
       const lv = await contextLevel($)
@@ -431,6 +499,8 @@ export async function prepare($: EngineInterface, s: Sess, reason: string): Prom
     await log($, s, { event: 'prepare-error', reason, error: errText(err) })
   } finally {
     s.prep.isRunning = false
+    // A compaction while this ran may have left work behind.
+    kickCatchUp($, s, 2000)
   }
 }
 
@@ -593,10 +663,18 @@ function coreKept(input: readonly SessionMessage[], core: SessionCompacted): Ses
   return cm.slice(1)
 }
 
-/** The rebuilt history (frame + layout) for everything before `kept`, or throws a Fallback. */
+/**
+ * The rebuilt history (frame + layout) for everything before `kept`, or throws a Fallback. First the
+ * layout with no model call: blocks and floor lines with no model text yet show the script version.
+ * If more than quickCompactMax blocks or floor lines would show that way, or the script text would
+ * push old blocks out (and compactWaitSeconds is above 0), the model writes them now, until the
+ * deadline, as before 0.1.8. Whatever still shows as
+ * script text is queued for the model to write right after the compaction.
+ */
 async function history($: EngineInterface, e: SessionCompactInput, kept: readonly SessionMessage[], s: Sess, deadline: number): Promise<{ text: string; info: Record<string, unknown> }> {
   const cfg = s.cfg
   const cpt = cfg.charsPerToken
+  const mayWait = cfg.compactWaitSeconds > 0 && cfg.summarizer !== 'script'
   let cut = findCut(s, kept)
   if (cut === undefined) {
     await refreshTranscript($, s)
@@ -634,43 +712,85 @@ async function history($: EngineInterface, e: SessionCompactInput, kept: readonl
   }
   for (let i = 0; i < lbs.length; i++) await fill(i)
 
-  // Floor lines are written alongside the block summaries (both stop at the deadline).
-  const floorP = stretchFloor($, s, blocks, current, deadline, true)
-  const sum = { ...newStats(), blocks: 0, standIns: 0, ms: 0, rounds: 0 }
-  for (let round = 0; round < 3; round++) {
-    const fit = fitLayout(lbs, layoutBudget, cpt, current)
-    const need = fit.assign.map((t, i) => (t !== null && t !== 'S4' && (lbs[i] as LayoutBlock).light === undefined && horizon.has(blocks[i] as Block) ? i : -1)).filter(i => i >= 0)
-    if (need.length === 0 || Date.now() > deadline) break
-    // Newest first: they show with the most detail, so they matter most if time runs out.
-    const todo = (await missing($, s, need.map(i => blocks[i] as Block))).reverse()
-    if (todo.length === 0) break
-    sum.rounds++
-    const r = await summarizeBlocks($, s, todo, deadline)
-    addStats(sum, r)
-    sum.blocks += r.blocks
-    sum.standIns += r.standIns
-    sum.ms += r.ms
-    for (const i of need) await fill(i)
+  // Blocks with no summary get fallback tiers (script text), then the fit uses real sizes only.
+  const withFallback = (): { lbs: LayoutBlock[]; standIn: Set<number> } => {
+    const standIn = new Set<number>()
+    const out = lbs.map((lb, i) => {
+      if (lb.light !== undefined) return lb
+      standIn.add(i)
+      return { ...lb, ...fallbackTiers(s, blocks[i] as Block), guess: undefined }
+    })
+    return { lbs: out, standIn }
   }
-  // Anything still missing gets fallback tiers, then the final fit uses real sizes only.
-  const standIn = new Set<number>()
-  lbs.forEach((lb, i) => {
-    if (lb.light !== undefined) return
-    const t = fallbackTiers(s, blocks[i] as Block)
-    lb.light = t.light
-    lb.heavy = t.heavy
-    lb.line = t.line
-    lb.guess = undefined
-    standIn.add(i)
-  })
-  const fl = await floorP
-  const fit = fitLayout(lbs, layoutBudget, cpt, current, HDR_TIERS, fl.floor)
+  // The layout with no model call: cached floor lines (script lines for the rest), script text for
+  // blocks with no summary yet.
+  let fl = await stretchFloor($, s, blocks, current, deadline, false)
+  let q = withFallback()
+  let fit = fitLayout(q.lbs, layoutBudget, cpt, current, HDR_TIERS, fl.floor)
+  // Script text is longer than a summary, so it can push the oldest blocks out. The layout with
+  // summary-sized guesses says how many would go anyway.
+  const guessFit = fitLayout(lbs, layoutBudget, cpt, current, HDR_TIERS, fl.floor)
+  const quick = {
+    blocks: [...q.standIn].filter(i => fit.assign[i] !== null && fit.assign[i] !== 'S4' && horizon.has(blocks[i] as Block)).length,
+    floors: fl.todo.length,
+    pushedOut: Math.max(0, fit.dropped - guessFit.dropped),
+  }
+  // Only worth a wait when more than a little is missing (benchmark: one block or line on script text
+  // recalls as well as waiting, seven do not), or when the script text would push blocks out.
+  const wait = mayWait && (quick.blocks > cfg.quickCompactMax || quick.floors > cfg.quickCompactMax || quick.pushedOut > 0)
+  const sum = { ...newStats(), blocks: 0, standIns: 0, ms: 0, rounds: 0 }
+  if (wait) {
+    // Floor lines are written alongside the block summaries (both stop at the deadline).
+    const floorP = stretchFloor($, s, blocks, current, deadline, true)
+    for (let round = 0; round < 3; round++) {
+      const f = fitLayout(lbs, layoutBudget, cpt, current)
+      const need = f.assign.map((t, i) => (t !== null && t !== 'S4' && (lbs[i] as LayoutBlock).light === undefined && horizon.has(blocks[i] as Block) ? i : -1)).filter(i => i >= 0)
+      if (need.length === 0 || Date.now() > deadline) break
+      // Newest first: they show with the most detail, so they matter most if time runs out.
+      const todo = (await missing($, s, need.map(i => blocks[i] as Block))).reverse()
+      if (todo.length === 0) break
+      sum.rounds++
+      const r = await summarizeBlocks($, s, todo, deadline)
+      addStats(sum, r)
+      sum.blocks += r.blocks
+      sum.standIns += r.standIns
+      sum.ms += r.ms
+      for (const i of need) await fill(i)
+    }
+    fl = await floorP
+    q = withFallback()
+    fit = fitLayout(q.lbs, layoutBudget, cpt, current, HDR_TIERS, fl.floor)
+  }
+  const standIn = q.standIn
   // Stand-ins that actually show (a block shown in full needs no summary).
-  const standInsUsed = [...standIn].filter(i => fit.assign[i] !== null && fit.assign[i] !== 'S4').length
-  const layout = renderLayout(lbs, fit.assign, current, HDR_TIERS, fl.floor)
+  const shownStandIns = [...standIn].filter(i => fit.assign[i] !== null && fit.assign[i] !== 'S4')
+  const standInsUsed = shownStandIns.length
+  const layout = renderLayout(q.lbs, fit.assign, current, HDR_TIERS, fl.floor)
   const text = frame + layout
   const total = Math.floor(text.length / cpt) + tailTokens
   if (total > cfg.budgetTokens || cfg.debugForceFallback === 'overrun') throw new Fallback('overrun', `${total} > ${cfg.budgetTokens}`)
+
+  // What showed as script text gets its model version right after the compaction (kickCatchUp):
+  // those blocks, the older stretches' floor lines, and the line of the stretch closing now.
+  const queued = { blocks: 0, floors: 0 }
+  if (cfg.summarizer !== 'script') {
+    for (const i of shownStandIns) {
+      const b = blocks[i] as Block
+      if (!horizon.has(b) || s.standIns.has(keyAt(i))) continue
+      s.catchUp.blocks.set(keyAt(i), b)
+      queued.blocks++
+    }
+    for (const t of fl.todo) {
+      s.catchUp.floors.set(t.key, t.input)
+      queued.floors++
+    }
+    const closing = blocks.filter(b => b.stretch === current)
+    if (closing.length > 0 && !(await hasFloor($, s, closing))) {
+      const f = floorKey(s, closing)
+      s.catchUp.floors.set(f.key, f.input)
+      queued.floors++
+    }
+  }
 
   const usedKeys = blocks.map((_, i) => i).filter(i => fit.assign[i] !== null && fit.assign[i] !== 'S4' && !standIn.has(i)).map(keyAt)
   const info = {
@@ -684,9 +804,13 @@ async function history($: EngineInterface, e: SessionCompactInput, kept: readonl
     tailTokens,
     keptMessages: kept.length,
     estTotalTokens: total,
+    waitSeconds: cfg.compactWaitSeconds,
+    missingAtStart: quick,
+    waited: wait,
     summarizedNow: sum,
     floor: fl.stats,
     standInsUsed,
+    catchUp: queued,
     usedKeys: usedKeys.length,
   }
   // Keep the entries this compaction used from expiring, later and off the hook's clock.
@@ -754,6 +878,7 @@ async function compactSkip($: EngineInterface, e: SessionCompactInput, next: (e:
     const result = assembleSkip(s.pendingSkip, core, s)
     s.pendingSkip = undefined
     await log($, s, { event: 'compact', mode: 'skip', trigger: e.trigger, ms: Date.now() - t0, coreMs, tailMessages: tail.length, summarizer: cfg.summarizer, ...built.info })
+    kickCatchUp($, s)
     return result
   } catch (err) {
     s.pendingSkip = undefined
@@ -775,12 +900,20 @@ export async function compactHook($: EngineInterface, e: SessionCompactInput, ne
   if (cfg.skipBuiltinSummary) return compactSkip($, e, next, s)
   const t0 = Date.now()
   const deadline = t0 + cfg.compactWaitSeconds * 1000
+  const mayWait = cfg.compactWaitSeconds > 0 && cfg.summarizer !== 'script'
   // Prepare while core compacts: read the transcript and summarise finished blocks still missing.
+  // Without a wait the model starts on them in the background: what it finishes while Claude Code
+  // writes its own summary is used, the rest shows as script text and is written after.
   const pre = (async (): Promise<unknown> => {
     await setUp($, s)
     if (cfg.debugForceFallback === 'prepare') throw new Fallback('forced-prepare')
     await refreshTranscript($, s)
     const todo = await likelyNeeded($, s, liveBlocks(s))
+    if (!mayWait) {
+      for (const b of todo) s.catchUp.blocks.set(keyOf(s, b), b)
+      kickCatchUp($, s, 0)
+      return undefined
+    }
     return todo.length > 0 ? summarizeBlocks($, s, todo, deadline) : undefined
   })().then(r => ({ ok: true as const, r }), (err: unknown) => ({ ok: false as const, err }))
 
@@ -805,6 +938,7 @@ export async function compactHook($: EngineInterface, e: SessionCompactInput, ne
       prepared: p.r ?? null,
       ...info,
     })
+    kickCatchUp($, s)
     return result
   } catch (err) {
     const reason = err instanceof Fallback ? err.reason : 'error'
