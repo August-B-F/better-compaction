@@ -71,6 +71,74 @@ describe('transcript parsing', () => {
   })
 })
 
+describe('the walk back through the transcript', () => {
+  const parse = (tb: TranscriptBuilder, rows = tb.rows): { t: Transcript; s4: string[] } => {
+    const t = new Transcript()
+    t.feed(rows.map(r => JSON.stringify(r)).join('\n') + '\n', true)
+    return { t, s4: buildStretches(t.chain()).stretches.flat().map(e => e.s4.trim()) }
+  }
+
+  test('every result of parallel tool calls shows, also those beside the chain, each once', () => {
+    const calls = ['one', 'two', 'three'].map(x => ({ id: `p-${x}`, name: 'Bash', input: { command: `echo ${x}` }, result: `result ${x}` }))
+    // The result written last carries the conversation on: with the first call's last, the calls after it are off the chain too.
+    for (const order of [[0, 1, 2], [2, 1, 0], [1, 2, 0]]) {
+      const tb = new TranscriptBuilder()
+      tb.user('run all three')
+      tb.parallel(calls, order)
+      tb.assistant('All three ran.')
+      const { t, s4 } = parse(tb)
+      expect(t.chain().length).toBeLessThan(tb.rows.length)
+      for (const x of ['one', 'two', 'three']) {
+        expect(s4.filter(l => l === `[tool Bash] echo ${x}`).length).toBe(1)
+        expect(s4.filter(l => l === `[Bash result] result ${x}`).length).toBe(1)
+        expect(s4.indexOf(`[Bash result] result ${x}`)).toBeGreaterThan(s4.indexOf(`[tool Bash] echo ${x}`))
+      }
+      expect(s4[s4.length - 1]).toContain('All three ran.')
+    }
+  })
+
+  test("the kept messages of this plugin's own compaction: tool results still linked to the calls before it don't hide the compaction", () => {
+    const tb = new TranscriptBuilder()
+    tb.turn(1, 'first request here', 'Done one.')
+    tb.turn(2, 'second request here', 'Done two.')
+    const kept = tb.rows.slice(-3).map(r => r.uuid as string) // the call, its result, the reply
+    const oldCall = kept[0] as string
+    tb.boundary(`${MARKER}\nrebuilt history`)
+    const n = tb.rows.length
+    tb.copyKept(kept)
+    ;(tb.rows[n + 1] as { parentUuid: string }).parentUuid = oldCall
+    tb.turn(3, 'third request here', 'Done three.')
+    const { t, s4 } = parse(tb)
+    const { stretches } = buildStretches(t.chain())
+    expect(stretches.length).toBe(2)
+    expect(s4.filter(l => l.includes('Done two.')).length).toBe(1)
+    expect(s4.filter(l => l.includes('echo check-2')).length).toBe(1)
+    expect(s4.filter(l => l.includes('first request here')).length).toBe(1)
+  })
+
+  test('a row that never reached the file: the walk goes on from the row before it', () => {
+    const tb = new TranscriptBuilder()
+    for (let i = 1; i <= 3; i++) tb.turn(i, `request number ${i}`, `Done ${i}.`)
+    const lost = tb.rows.findIndex(r => JSON.stringify(r).includes('tool2') && r.type === 'user')
+    const { s4 } = parse(tb, tb.rows.filter((_, i) => i !== lost))
+    expect(s4.filter(l => l.includes('request number')).length).toBe(3)
+  })
+
+  test('rows written again under the same id after a compaction do not end the walk', () => {
+    const tb = new TranscriptBuilder()
+    tb.turn(1, 'first request here', 'Done one.')
+    tb.turn(2, 'second request here', 'Done two.')
+    const tail = tb.rows.slice(-2)
+    tb.boundary('summary')
+    const sum = tb.rows[tb.rows.length - 1]?.uuid as string
+    const again = tail.map((r, i) => ({ ...r, parentUuid: i === 0 ? sum : (tail[i - 1]?.uuid as string) }))
+    const after = { type: 'user', uuid: 'later', parentUuid: again[1]?.uuid, timestamp: '2026-01-01T12:00:00Z', message: { role: 'user', content: 'and now this' } }
+    const { s4 } = parse(tb, [...tb.rows, ...again, after])
+    expect(s4.filter(l => l.includes('first request here')).length).toBe(1)
+    expect(s4.filter(l => l.includes('Done two.')).length).toBe(1)
+  })
+})
+
 describe('blocks', () => {
   const u = (t: string, queued = false): Ev => userEvent('x', t, 0, queued)
   const a = (t: string): Ev => assistantEvent('x', t)

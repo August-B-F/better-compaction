@@ -3,7 +3,9 @@
 //
 // - Rows are read in file order; the conversation is the parent chain from the newest row back,
 //   crossing each compact_boundary through its logicalParentUuid (so a rewind's abandoned branch
-//   is left out).
+//   is left out). Three things the bare parent links get wrong are put right (see chain and offChain):
+//   the results of parallel tool calls, which mostly hang beside the chain, the tool results a compaction
+//   kept, whose links jump back over it, and a row that never made it into the file.
 // - A stretch is the part between two compactions. After a boundary come the compaction's own
 //   rows (the built-in summary or this plugin's history message: skipped), then copies of the
 //   messages the compaction kept word for word. As in the benchmark, those copies start the next
@@ -60,6 +62,11 @@ export type Row = {
   logicalParent?: string
   isBoundary: boolean
   events: Ev[]
+  /** Place in the file, and how many compactions came before it. */
+  n?: number
+  bounds?: number
+  /** The row read right before this one. */
+  before?: string
 }
 
 type Json = Record<string, unknown>
@@ -266,6 +273,16 @@ export class Transcript {
   done: DoneMap = new Map()
   /** What else the state block reads: compaction times, Claude Code's task_status rows, restarts. */
   marks: TxMarks = newMarks()
+  /** The newest assistant row holding each tool call, and every row holding a result for it. */
+  private callRow = new Map<string, string>()
+  private resultRows = new Map<string, string[]>()
+  /** Rows of each assistant message that hold a tool call, by message id (or row, without one), and which made several. */
+  private messageRows = new Map<string, string[]>()
+  private parallel = new Set<string>()
+  private bounds = 0
+  private count = 0
+  /** Rows written again under the same uuid after a compaction (older Claude Code versions): the first writing. */
+  private rewritten = new Map<string, Row>()
   private version = ''
   private leftover = ''
   parsedLines = 0
@@ -307,6 +324,7 @@ export class Transcript {
       isBoundary,
       events: isBoundary ? [] : rowEvents(d, this.names, this.uses),
     }
+    this.link(row, isObj(d.message) ? s(d.message.id) : '')
     this.rows.set(uuid, row)
     this.last = uuid
     this.noteEnds(d, row.events)
@@ -323,7 +341,37 @@ export class Transcript {
     }
   }
 
-
+  /** Where a new row sits, and which calls and results it holds. */
+  private link(row: Row, mid: string): void {
+    const old = this.rows.get(row.uuid)
+    const isAgain = old !== undefined && old.bounds === this.bounds
+    row.n = isAgain ? old.n : this.count++
+    row.before = isAgain ? old.before : this.last
+    row.bounds = this.bounds
+    if (old !== undefined && !isAgain && !this.rewritten.has(row.uuid)) this.rewritten.set(row.uuid, old)
+    if (row.isBoundary) this.bounds++
+    for (const e of row.events) {
+      if (e.id === undefined) continue
+      if (e.kind === 'tool_use') this.callRow.set(e.id, row.uuid)
+      else if (e.kind === 'tool_result') {
+        const list = this.resultRows.get(e.id)
+        if (list === undefined) this.resultRows.set(e.id, [row.uuid])
+        else if (!list.includes(row.uuid)) list.push(row.uuid)
+        // A compaction writes the messages it keeps again after its boundary, but the results' links still
+        // lead to the calls before it. Follow the copy of the call instead, or the walk skips the boundary.
+        const from = row.parent !== undefined ? this.rows.get(row.parent) : undefined
+        const call = this.rows.get(this.callRow.get(e.id) ?? '')
+        if (from !== undefined && call !== undefined && (from.bounds ?? 0) < this.bounds && call.bounds === this.bounds) row.parent = call.uuid
+      }
+    }
+    const calls = row.events.reduce((n, e) => (e.kind === 'tool_use' ? n + 1 : n), 0)
+    if (calls === 0) return
+    const m = mid || row.uuid
+    const list = this.messageRows.get(m)
+    if (list === undefined) this.messageRows.set(m, [row.uuid])
+    else if (!list.includes(row.uuid)) list.push(row.uuid)
+    if (calls > 1 || (list !== undefined && list.length > 1)) this.parallel.add(m)
+  }
 
   /** Records the ends a row reports: notices, stopped tasks, task_status attachments. */
   private noteEnds(d: Json, events: readonly Ev[]): void {
@@ -352,19 +400,94 @@ export class Transcript {
     if (n && isEnd(n.status)) for (const id of n.ids) markDone(this.done, id, parseTs(d.timestamp))
   }
 
-  /** The conversation's rows oldest first: the parent chain from the newest row. */
+  /**
+   * The conversation's rows oldest first: the parent chain from the newest row. Where a parent is not in the
+   * file (a row lost in a crash), the walk goes on from the row written just before.
+   */
   chain(): Row[] {
     const out: Row[] = []
     const seen = new Set<string>()
     let cur = this.last
-    while (cur !== undefined && !seen.has(cur)) {
-      const r = this.rows.get(cur)
-      if (r === undefined) break
-      seen.add(cur)
+    let from: Row | undefined
+    const first = new Set<string>()
+    while (cur !== undefined) {
+      let r = this.rows.get(cur)
+      if (r === undefined) {
+        r = from?.before !== undefined ? this.rows.get(from.before) : undefined
+        if (r === undefined) break
+      }
+      if (seen.has(r.uuid)) {
+        // Been here: past the compaction that wrote this row again, its first writing leads further back.
+        const w = this.rewritten.get(r.uuid)
+        if (w === undefined || first.has(w.uuid)) break
+        first.add(w.uuid)
+        r = w
+      }
+      seen.add(r.uuid)
       out.push(r)
+      from = r
       cur = r.isBoundary ? (r.logicalParent ?? r.parent) : r.parent
     }
-    return out.reverse()
+    out.reverse()
+    this.offChain(out, seen)
+    return out
+  }
+
+  /**
+   * Adds the parallel tool calls and results that hang beside the chain. When Claude makes several calls in
+   * one message, each result is linked to its own call and the conversation goes on from one of them only,
+   * so the others (and sometimes their calls) are not on the walk. They go back in right after the last row of
+   * their message (its results included) on a copy of that row.
+   */
+  private offChain(chain: Row[], on: ReadonlySet<string>): void {
+    const extra = new Map<string, Ev[]>()
+    for (const mid of this.parallel) {
+      const rows = this.messageRows.get(mid) as string[]
+      if (!rows.some(u => on.has(u))) continue
+      let last: Row | undefined
+      const see = (r: Row): void => {
+        if (last === undefined || (r.n ?? 0) > (last.n ?? 0)) last = r
+      }
+      const missing: { n: number; e: Ev }[] = []
+      const ids = new Set<string>()
+      // A compaction's kept copies repeat a message's rows: a call counts as there when any of its rows is.
+      const here = new Set<string>()
+      for (const u of rows) {
+        const r = this.rows.get(u) as Row
+        if (on.has(u)) see(r)
+        for (const e of r.events) {
+          if (e.kind !== 'tool_use' || e.id === undefined) continue
+          ids.add(e.id)
+          if (on.has(u)) here.add(e.id)
+        }
+      }
+      for (const id of ids) {
+        if (!here.has(id)) {
+          const u = rows.find(x => (this.rows.get(x) as Row).events.some(e => e.kind === 'tool_use' && e.id === id)) as string
+          const r = this.rows.get(u) as Row
+          missing.push({ n: r.n ?? 0, e: r.events.find(e => e.kind === 'tool_use' && e.id === id) as Ev })
+        }
+        const res = this.resultRows.get(id) ?? []
+        const there = res.filter(u => on.has(u))
+        for (const u of there) see(this.rows.get(u) as Row)
+        if (there.length > 0 || res.length === 0) continue
+        const r = this.rows.get(res[0] as string) as Row
+        const e = r.events.find(x => x.kind === 'tool_result' && x.id === id)
+        if (e !== undefined) missing.push({ n: r.n ?? 0, e })
+      }
+      if (missing.length === 0 || last === undefined) continue
+      missing.sort((x, y) => x.n - y.n)
+      const at = (last as Row).uuid
+      extra.set(at, [...(extra.get(at) ?? []), ...missing.map(x => x.e)])
+    }
+    if (extra.size === 0) return
+    chain.forEach((r, i) => {
+      const more = extra.get(r.uuid)
+      if (more !== undefined) {
+        chain[i] = { ...r, events: [...r.events, ...more] }
+        extra.delete(r.uuid)
+      }
+    })
   }
 }
 
@@ -378,8 +501,9 @@ export type Stretches = {
 }
 
 /**
- * How many events at the start of `cur` are copies of events at the end of `prev`, allowing a few
+ * How many events at the end of `prev` come back as copies at the start of `cur`, allowing a few
  * trailing slash-command events in `prev` after them (a /compact line written before the boundary).
+ * First in the exact order, else in any order (the results of parallel calls can be written in another).
  */
 export function matchCopiedTail(prev: readonly Ev[], cur: readonly Ev[]): { k: number; skip: number } {
   const first = cur[0]
@@ -397,6 +521,17 @@ export function matchCopiedTail(prev: readonly Ev[], cur: readonly Ev[]): { k: n
           break
         }
       }
+      if (ok) return { k, skip }
+    }
+  }
+  for (let skip = 0; skip <= 3 && skip <= prev.length; skip++) {
+    if (skip > 0 && prev[prev.length - skip]?.kind !== 'command') break
+    const end = prev.length - skip
+    for (let k = Math.min(end, 400); k >= 2; k--) {
+      if (prev[end - k]?.fp !== first.fp) continue
+      const have = new Set(cur.slice(0, k + 40).map(e => e.fp))
+      let ok = true
+      for (let i = 1; i < k && ok; i++) ok = have.has(prev[end - k + i]?.fp ?? '')
       if (ok) return { k, skip }
     }
   }

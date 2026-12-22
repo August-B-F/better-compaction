@@ -47,6 +47,21 @@ describe('where things stand', () => {
     expect(text).not.toContain('job2')
   })
 
+  test("an agent that stopped to wait on its own background work still runs until it's really done", () => {
+    const tb = new TranscriptBuilder()
+    tb.user('gather the data')
+    tb.assistant('', [{ id: 'a1', name: 'Agent', input: { description: 'Gather the data', prompt: 'p', run_in_background: true } }])
+    tb.result('a1', 'Async agent launched successfully.\nagentId: ag77 (use SendMessage with to: \'ag77\')')
+    tb.user('<task-notification>\n<task-id>ag77</task-id>\n<status>completed</status>\n<summary>Agent "Gather the data" is waiting on its own background work</summary>\n</task-notification>')
+    tb.assistant('Still going.')
+    let p = parse(tb)
+    expect(liveState(p.events, p.t.done, tb.clock + 60_000).running.map(r => r.id)).toEqual(['ag77'])
+    tb.user('<task-notification>\n<task-id>ag77</task-id>\n<status>completed</status>\n<summary>Agent "Gather the data" finished</summary>\n</task-notification>')
+    tb.assistant('Done.')
+    p = parse(tb)
+    expect(liveState(p.events, p.t.done, tb.clock + 60_000).running.length).toBe(0)
+  })
+
   test('an agent: a notice that lands off the chain (a queued one) ends it; a later message to it starts it again', () => {
     const tb = new TranscriptBuilder()
     tb.user('look into it')

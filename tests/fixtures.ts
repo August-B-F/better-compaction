@@ -35,6 +35,21 @@ export class TranscriptBuilder {
     return this.push({ type: 'user', message: { role: 'user', content: text } }, { role: 'user', text, toolUses: [] })
   }
 
+  /**
+   * Several calls made in one message, as Claude Code writes them: a row per call, each linked to the one
+   * before, and a row per result linked to its own call. The conversation goes on from the result written
+   * last, so the other results (and maybe calls) sit beside the chain. `order`: which result comes when.
+   */
+  parallel(calls: { id: string; name: string; input: Record<string, unknown>; result: string }[], order = calls.map((_, i) => i)): void {
+    const mid = `msg_${this.n}`
+    const callRow: string[] = []
+    for (const c of calls) callRow.push(this.push({ type: 'assistant', message: { id: mid, role: 'assistant', content: [{ type: 'tool_use', id: c.id, name: c.name, input: c.input }] } }))
+    for (const i of order) {
+      this.last = callRow[i] as string
+      this.push({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: calls[i]?.id, content: calls[i]?.result }] } })
+    }
+  }
+
   assistant(text: string, tools: { id: string; name: string; input: Record<string, unknown> }[] = []): string {
     const content: unknown[] = []
     if (text) content.push({ type: 'text', text })

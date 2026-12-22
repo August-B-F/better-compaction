@@ -160,6 +160,8 @@ export function noteFacts(text: string): NoteFacts | undefined {
   if (list) for (const x of (list[1] as string).split(',')) if (strip(x)) ids.push(strip(x))
   if (ids.length === 0) return undefined
   const st = NOTE_TAG('status').exec(text)
+  // An agent that stopped while its own background work goes on says 'completed', but it isn't done yet.
+  if (/<summary>[^<]* is waiting on its own background work<\/summary>/.test(text)) return { ids: [...new Set(ids)], status: 'running' }
   return { ids: [...new Set(ids)], status: st ? strip(st[1] as string).toLowerCase() : 'completed' }
 }
 

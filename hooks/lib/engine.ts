@@ -813,7 +813,8 @@ async function history($: EngineInterface, e: SessionCompactInput, kept: readonl
 
   const tailTokens = Math.floor(keptChars(kept) / cpt) + 60
   const frame = frameText(s.tx?.path ?? '', e.instructions, s.cfg.recall)
-  let layoutBudget = cfg.budgetTokens - tailTokens - Math.floor(frame.length / cpt)
+  // 3 tokens spare: every part is rounded down on its own, and their sum may not end up over the budget.
+  let layoutBudget = cfg.budgetTokens - tailTokens - Math.floor(frame.length / cpt) - 3
   if (layoutBudget < MIN_LAYOUT_TOKENS) throw new Fallback('tail-too-big', `${tailTokens} tokens kept`)
   // Where things stand: facts from the transcript now, git in the background while the layout is prepared.
   // A failure here only costs the block, never the history.

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.11
+
+- Fixed the plugin missing parts of a session. When Claude runs several tools at once only one of the results was in the rebuilt history, the rest were gone, about 3 or 4% of all results in my sessions. They're all there now.
+- Everything after the plugin's own first compaction counted as one big part, so none of it got the one line that older parts are supposed to keep. Now every compaction splits it like it should.
+- If a line was missing from the transcript, after a crash for example, or written twice, everything before it was ignored. In my longest session the plugin only saw 601 of my 1,119 messages because of that. It reads the whole thing now.
+- The recall quiz is 0.7 points lower on 1,032 questions (0.4 on the usual 576), the results that came back take a bit of room from older stuff. Compaction time is the same, except in that huge session where it takes about 0.2 s longer since there's twice as much to read.
+- An agent that's still waiting on its own background work doesn't get counted as finished anymore in the where-things-stand part.
+- The history could end up 1 or 2 tokens over the budget from rounding, and then you got the slow built-in compaction instead. Fixed.
+
 ## 0.1.10
 
 - Summaries are written by Sonnet 5.6 now instead of 5.5. I ran the recall quiz on both, 576 questions, and it's the same (78.5 vs 78.4). The difference is it gets less wrong. In 72 random blocks it had 13 wrong or made up facts and 5.5 had 35, and only 1 of them was a big one compared to 8. Speed is about the same.
