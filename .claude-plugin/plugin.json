@@ -1,6 +1,6 @@
 {
   "name": "better-compaction",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "Changes what Claude keeps when it auto-compacts. Recent chat stays word for word, older stuff gets squeezed more the older it is. Adds a recall tool to search your old chats. Falls back to the built-in compaction on any error.",
   "author": { "name": "August-B-F" },
   "homepage": "https://github.com/August-B-F/better-compaction",

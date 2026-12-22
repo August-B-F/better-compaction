@@ -110,6 +110,11 @@ export async function pool<T>(tasks: (() => Promise<T>)[], n: number): Promise<T
   return out
 }
 
+/** A light summary far too short for its block: under 25 words for more than 3,000 characters. */
+export function isTooShort(light: string | undefined, raw: string): boolean {
+  return light !== undefined && raw.length > 3000 && light.trim().split(/\s+/).length < 25
+}
+
 /**
  * Summarises items with a model, as the benchmark did: light from the raw blocks in batches of up to
  * 60,000 characters, a single retry for a block the answer left out, then heavy and line from the
@@ -165,8 +170,17 @@ export async function summarizeWithModel(
         const t = got.get(k + 1)
         if (t) light.set(i, t)
       })
+      // Now and then a block's text ends up under the block before it and its own section says it's empty.
+      // Ask for both again, alone. The first answers stay if that fails.
+      const redo = new Set<number>()
+      need.forEach((i, k) => {
+        if (!isTooShort(light.get(i), (items[i] as SumItem).raw)) return
+        redo.add(i)
+        const prev = need[k - 1]
+        if (prev !== undefined) redo.add(prev)
+      })
       for (const i of need) {
-        if (light.has(i) || expired()) continue
+        if ((light.has(i) && !redo.has(i)) || expired()) continue
         const one = '=== BLOCK 1 ===\n' + (items[i] as SumItem).raw + "\n\nWrite the cleaned-up version, starting with '=== BLOCK 1 ==='."
         const t = splitMarked(await call(LIGHT_SYS, one, 32000)).get(1)
         if (t) light.set(i, t)

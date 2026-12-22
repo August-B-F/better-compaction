@@ -74,7 +74,7 @@ describe('compaction', () => {
     expect(first.text).toContain('Request 30: please handle item 30.')
     expect(Math.floor(first.text.length / 2.4) < 15000).toBe(true)
     expect(w.prompts.length > 0).toBe(true)
-    expect(w.prompts.every(p => p.model === 'claude-sonnet-5-5')).toBe(true)
+    expect(w.prompts.every(p => p.model === 'claude-sonnet-5-6')).toBe(true)
     const log = logRows(w.files).find(x => x.event === 'compact')
     expect(log?.cutBy).toBe('handle')
     expect([...w.files.keys()].some(k => k.startsWith(`${DATA}/summaries/`))).toBe(true)
@@ -261,7 +261,7 @@ describe('falling back to the built-in result', () => {
 
   test('light done, heavy and line failing: the light text is kept and reused, the rest comes from the script', { options: WAIT }, async ($, on) => {
     const tb = longSession(30)
-    const w = world(on, { files: { [TPATH]: tb.jsonl() }, model: (sys, p) => (sys.startsWith('You clean up') ? defaultModel(sys, p) : undefined) })
+    const w = world(on, { files: { [TPATH]: tb.jsonl() }, model: (sys, p) => (sys.startsWith('You clean up') ? defaultModel(sys, p).replace(/(LIGHT summary of block \d+\.)/g, '$1' + ' word'.repeat(30)) : undefined) })
     on('session.compact', (_, e) => coreLike(2)(e))
     const r = await compactSeen($, { trigger: 'auto', messages: tb.messages })
     const text = r.messages?.[0]?.text ?? ''

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.10
+
+- Summaries are written by Sonnet 5.6 now instead of 5.5. I ran the recall quiz on both, 576 questions, and it's the same (78.5 vs 78.4). The difference is it gets less wrong. In 72 random blocks it had 13 wrong or made up facts and 5.5 had 35, and only 1 of them was a big one compared to 8. Speed is about the same.
+- 5.6 can put a block's text under the block before it and call the real one empty. It did that in 1 of 120 blocks. If a long block comes back with almost nothing, both get asked for again, alone.
+
 ## 0.1.9
 
 - New where-things-stand part at the end of the history. It lists the background agents and jobs with no finish seen yet, what's scheduled, the files this session changed that git still shows as uncommitted, and the questions in Claude's last reply. It all comes from the transcript and `git status`, no model, so it doesn't guess. If it can't tell, it leaves that bit out. On 36 real points the questions about what was still running went from 68% right to 90%. Turn it off with `stateBlock`, or just the git part with `stateGit`.

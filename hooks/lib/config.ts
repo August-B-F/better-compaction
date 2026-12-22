@@ -54,9 +54,11 @@ export type Summarizer = (typeof SUMMARIZERS)[number]
 
 /** Model ids behind the summariser names. */
 export const SUMMARY_MODEL: Record<Exclude<Summarizer, 'script'>, string> = {
-  sonnet: 'claude-sonnet-5-5',
+  sonnet: 'claude-sonnet-5-6',
   haiku: 'claude-haiku-5-5',
 }
+/** Thinking effort per model. Sonnet 5.6 was tested on low (same recall as Sonnet 5.5, fewer wrong facts). */
+export const SUMMARY_EFFORT: Record<string, 'low' | 'medium'> = { 'claude-sonnet-5-6': 'low' }
 export const FORCE_STEPS = ['off', 'prepare', 'layout', 'timeout', 'overrun', 'throw-after-core'] as const
 
 export const DEFAULTS: Config = {

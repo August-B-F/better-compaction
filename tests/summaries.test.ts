@@ -35,6 +35,38 @@ describe('model answers', () => {
     expect(out.stats.inputTokens).toBe(10 * calls.length)
   })
 
+  test("a block's text put under the block before it: both are asked for again alone", async () => {
+    const items = [0, 1, 2].map(i => ({ id: `k${i}`, raw: `raw block ${i} ` + 'r'.repeat(4000), s4: `s4 ${i}` }))
+    const long = 'word '.repeat(60).trim()
+    const prompts: string[] = []
+    const complete: CompleteFn = async req => {
+      if (req.system !== LIGHT_SYS) return { text: defaultModel(req.system, req.prompt) }
+      prompts.push(req.prompt)
+      if (prompts.length === 1) return { text: `=== BLOCK 1 ===\n${long} and also block two\n=== BLOCK 2 ===\n(empty block)\n=== BLOCK 3 ===\n${long}` }
+      return { text: `=== BLOCK 1 ===\nALONE ${long}` }
+    }
+    const out = await summarizeWithModel(items, complete)
+    expect(prompts.length).toBe(3)
+    expect(prompts[1]).toContain('raw block 0')
+    expect(prompts[2]).toContain('raw block 1')
+    expect(out.done.get('k0')?.light.startsWith('ALONE')).toBe(true)
+    expect(out.done.get('k1')?.light.startsWith('ALONE')).toBe(true)
+    expect(out.done.get('k2')?.light).toBe(long)
+  })
+
+  test('a short answer for a short block is fine, and a failed second try keeps the first answer', async () => {
+    let n = 0
+    const complete: CompleteFn = async req => {
+      if (req.system !== LIGHT_SYS) return { text: defaultModel(req.system, req.prompt) }
+      n++
+      return n === 1 ? { text: '=== BLOCK 1 ===\nshort one\n=== BLOCK 2 ===\nshort two' } : { error: 'api-error' }
+    }
+    const out = await summarizeWithModel([{ id: 'a', raw: 'raw', s4: 's' }, { id: 'b', raw: 'r'.repeat(4000), s4: 's' }], complete)
+    expect(n).toBe(3)
+    expect(out.done.get('a')?.light).toBe('short one')
+    expect(out.done.get('b')?.light).toBe('short two')
+  })
+
   test('a block whose light summary fails gets the stand-ins and no more calls', async () => {
     let n = 0
     const complete: CompleteFn = async () => {
@@ -66,7 +98,7 @@ describe('model answers', () => {
     let isOver = false
     const complete: CompleteFn = async req => {
       if (++n === 3) isOver = true
-      return { text: defaultModel(req.system, req.prompt) }
+      return { text: defaultModel(req.system, req.prompt) + (req.system === LIGHT_SYS ? ' word'.repeat(30) : '') }
     }
     const out = await summarizeWithModel(items, complete, { concurrency: 1, isExpired: () => isOver })
     expect(n).toBe(3)

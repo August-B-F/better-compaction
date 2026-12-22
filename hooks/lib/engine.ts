@@ -5,7 +5,7 @@
 import type { EngineInterface, SessionCompactInput, SessionCompacted, SessionCompactResult, SessionMessage } from 'claude-code'
 import { blockHashOf, blockRaw, LIGHT_HEAVY_FROM, makeBlocks, PROMPT_VERSION, type Block } from './blocks'
 import { cacheGet, cachePut, cacheTouch, cleanup, joinPath, newCache, type CacheState } from './cache'
-import { SUMMARY_MODEL, type Config } from './config'
+import { SUMMARY_EFFORT, SUMMARY_MODEL, type Config } from './config'
 import { hashText } from './hash'
 import { fitLayout, guessSizes, HDR_TIERS, renderLayout, tierCounts, type Floor, type LayoutBlock } from './layout'
 import { logWrite, newLog, setLogTarget, type LogState } from './log'
@@ -304,7 +304,7 @@ function completeFn($: EngineInterface, model: string, deadline: number | undefi
         system: req.system,
         prompt: req.prompt,
         maxTokens: req.maxTokens,
-        effort: 'medium',
+        effort: SUMMARY_EFFORT[model] ?? 'medium',
         thinking: true,
         timeoutMs: Math.min(600000, left),
       })
