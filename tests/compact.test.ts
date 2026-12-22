@@ -6,6 +6,7 @@ import { DEFAULTS, readConfig } from '../hooks/lib/config'
 import { keyOf, newSess } from '../hooks/lib/engine'
 import { HEAVY_SYS, LIGHT_SYS, LINE_SYS } from '../hooks/lib/summaries'
 import { cacheGet, newCache } from '../hooks/lib/cache'
+import { fmtRange } from '../hooks/lib/text'
 import { compactSeen, coreLike, DATA, defaultModel, longSession, TPATH, TranscriptBuilder, world, type World } from './fixtures'
 
 const OPTS = { budgetTokens: 15000, skipBuiltinSummary: false }
@@ -123,8 +124,12 @@ describe('compaction', () => {
     on('session.compact', (_, e) => coreLike(2)(e))
     const r = await compactSeen($, { trigger: 'auto', messages: tb.messages })
     const text = r.messages?.[0]?.text ?? ''
-    expect(text).toContain('##### Stretch 1 of the session (compacted 1 time(s) before the newest stretch) #####')
-    expect(text).toContain('##### Stretch 2 of the session (the newest stretch) #####')
+    // Each stretch header carries the stretch's local time range (rows are a minute apart, from 09:00 UTC;
+    // the last two rows of stretch 1 were kept, so they count in stretch 2).
+    const t0 = Date.parse('2026-01-01T09:01:00Z')
+    expect(text).toContain(`##### Stretch 1 of the session (${fmtRange(t0, t0 + 45 * 60_000)}, compacted 1 time(s) before the newest stretch) #####`)
+    expect(text).toMatch(/##### Stretch 2 of the session \(\d{4}-\d\d-\d\d \d\d:\d\d to [\d :-]+, the newest stretch\) #####/)
+    expect(text).toMatch(/--- Block \d+, \d{4}-\d\d-\d\d \d\d:\d\d \(/)
     expect(text).not.toContain('an earlier rebuilt history')
     expect(logRows(w.files).find(x => x.event === 'compact')?.stretches).toBe(2)
   })
@@ -267,7 +272,7 @@ describe('falling back to the built-in result', () => {
     for (let i = 1; i <= 30; i++) expect(light.filter(x => x.prompt.includes(`Request ${i}: please`)).length <= 1).toBe(true)
     // Short and one-line summaries come from the script (the reply's first sentence), not from the cut raw log.
     // Each entry starts with the request verbatim; the summary is the line after.
-    const short = [...text.matchAll(/--- Block \d+ \((?:short summary|one-line summary)\) ---\n([\s\S]*?)(?:\n\n|$)/g)]
+    const short = [...text.matchAll(/--- Block \d+, [\d :-]+ \((?:short summary|one-line summary)\) ---\n([\s\S]*?)(?:\n\n|$)/g)]
       .map(m => (m[1] as string).split('\n').filter(l => !l.startsWith('USER (verbatim)')).join(' '))
     expect(short.length > 0).toBe(true)
     expect(short.every(x => x.startsWith('Done with request'))).toBe(true)

@@ -3,6 +3,8 @@
 // The largest a whose rendered layout fits the budget wins (binary search over block boundaries).
 // If even all one-line summaries are too big, the oldest blocks are dropped.
 
+import { fmtRange, fmtTime } from './text'
+
 export type Tier = 'S4' | 'light' | 'heavy' | 'line'
 
 export const TIER_LABEL: Record<Tier, string> = {
@@ -21,8 +23,13 @@ export type LayoutBlock = {
   /** Stretch index, oldest = 0. */
   stretch: number
   s4: string
-  /** User messages verbatim, put in front of the heavy and one-line text. */
+  /** User messages verbatim, put in front of the heavy and one-line text (and of the light text when uvLong). */
   uv: string
+  /** A user message is too long for the light summary to keep word for word: show uv in front of it too. */
+  uvLong?: boolean
+  /** Time of the block's first and last event (ms). */
+  t0?: number
+  t1?: number
   light?: string
   heavy?: string
   line?: string
@@ -45,11 +52,13 @@ export function guessSizes(rawLen: number): { light: number; heavy: number; line
 }
 
 /** Text of a block in a tier, or undefined when that summary is missing. */
+const withUv = (b: LayoutBlock, t: Tier): boolean => Boolean(b.uv) && (t === 'heavy' || t === 'line' || (t === 'light' && Boolean(b.uvLong)))
+
 export function tierText(b: LayoutBlock, t: Tier): string | undefined {
   if (t === 'S4') return b.s4
   const s = b[t]
   if (s === undefined) return undefined
-  if ((t === 'heavy' || t === 'line') && b.uv) return b.uv + '\n' + s
+  if (withUv(b, t)) return b.uv + '\n' + s
   return s
 }
 
@@ -57,7 +66,7 @@ function tierLen(b: LayoutBlock, t: Tier): number {
   const s = tierText(b, t)
   if (s !== undefined) return s.length
   const g = b.guess?.[t as 'light' | 'heavy' | 'line'] ?? 0
-  return (t === 'heavy' || t === 'line') && b.uv ? b.uv.length + 1 + g : g
+  return withUv(b, t) ? b.uv.length + 1 + g : g
 }
 
 export function assignByAge(blocks: readonly LayoutBlock[], a: number, cpt: number): Assignment {
@@ -71,14 +80,34 @@ export function assignByAge(blocks: readonly LayoutBlock[], a: number, cpt: numb
   return out
 }
 
-function stretchHeader(si: number, current: number, floor: Floor): string {
-  const ago = current - si
-  const line = floor[si]
-  return `\n##### Stretch ${si + 1} of the session (${ago === 0 ? 'the newest stretch' : `compacted ${ago} time(s) before the newest stretch`}) #####` + (line ? `\nIn short: ${line}` : '')
+/** Time range of each stretch over all its blocks (dropped ones too). */
+export type Spans = ReadonlyMap<number, { t0: number; t1: number }>
+
+export function stretchSpans(blocks: readonly LayoutBlock[]): Spans {
+  const out = new Map<number, { t0: number; t1: number }>()
+  for (const b of blocks) {
+    if (b.t0 === undefined) continue
+    const t1 = b.t1 ?? b.t0
+    const r = out.get(b.stretch)
+    if (r === undefined) out.set(b.stretch, { t0: b.t0, t1 })
+    else {
+      if (b.t0 < r.t0) r.t0 = b.t0
+      if (t1 > r.t1) r.t1 = t1
+    }
+  }
+  return out
 }
 
-function blockHeader(n: number, t: Tier): string {
-  return `--- Block ${n} (${TIER_LABEL[t]}) ---\n`
+function stretchHeader(si: number, current: number, floor: Floor, spans: Spans): string {
+  const ago = current - si
+  const line = floor[si]
+  const sp = spans.get(si)
+  const when = sp ? `${fmtRange(sp.t0, sp.t1)}, ` : ''
+  return `\n##### Stretch ${si + 1} of the session (${when}${ago === 0 ? 'the newest stretch' : `compacted ${ago} time(s) before the newest stretch`}) #####` + (line ? `\nIn short: ${line}` : '')
+}
+
+function blockHeader(n: number, t: Tier, t0: number | undefined): string {
+  return `--- Block ${n}${t0 !== undefined ? `, ${fmtTime(t0)}` : ''} (${TIER_LABEL[t]}) ---\n`
 }
 
 /**
@@ -101,28 +130,29 @@ function forEachPart(blocks: readonly LayoutBlock[], assign: Assignment, floor: 
 }
 
 /** Length in characters of the rendered layout, with guesses standing in for missing summaries. */
-export function layoutLength(blocks: readonly LayoutBlock[], assign: Assignment, current: number, header: string, floor: Floor = []): number {
+export function layoutLength(blocks: readonly LayoutBlock[], assign: Assignment, current: number, header: string, floor: Floor = [], spans: Spans = stretchSpans(blocks)): number {
   let len = header.length
   let parts = 0
   forEachPart(blocks, assign, floor, (kind, i, n) => {
     const b = blocks[i] as LayoutBlock
-    if (kind === 'stretch') len += stretchHeader(b.stretch, current, floor).length
-    else len += blockHeader(n, assign[i] as Tier).length + tierLen(b, assign[i] as Tier)
+    if (kind === 'stretch') len += stretchHeader(b.stretch, current, floor, spans).length
+    else len += blockHeader(n, assign[i] as Tier, b.t0).length + tierLen(b, assign[i] as Tier)
     parts++
   })
   return len + 2 + Math.max(0, parts - 1) * 2
 }
 
 export function renderLayout(blocks: readonly LayoutBlock[], assign: Assignment, current: number, header: string, floor: Floor = []): string {
+  const spans = stretchSpans(blocks)
   const parts: string[] = []
   forEachPart(blocks, assign, floor, (kind, i, n) => {
     const b = blocks[i] as LayoutBlock
-    if (kind === 'stretch') parts.push(stretchHeader(b.stretch, current, floor))
+    if (kind === 'stretch') parts.push(stretchHeader(b.stretch, current, floor, spans))
     else {
       const t = assign[i] as Tier
       const s = tierText(b, t)
       if (s === undefined) throw new Error(`missing ${t} summary for block ${i}`)
-      parts.push(blockHeader(n, t) + s)
+      parts.push(blockHeader(n, t, b.t0) + s)
     }
   })
   return header + '\n\n' + parts.join('\n\n')
@@ -141,7 +171,8 @@ export const S4_SHARE = 0.4
  * its floor line. Never drops a block that would show in full or as a summary.
  */
 export function fitLayout(blocks: readonly LayoutBlock[], budgetTokens: number, cpt: number, current: number, header = HDR_TIERS, floor: Floor = []): Fit {
-  const f0 = fitByAge(blocks, budgetTokens, cpt, current, header, floor)
+  const spans = stretchSpans(blocks)
+  const f0 = fitByAge(blocks, budgetTokens, cpt, current, header, floor, spans)
   const cap = S4_SHARE * budgetTokens
   if (f0.a >= cap && f0.dropped === 0) return f0
   const cands = [0]
@@ -155,7 +186,7 @@ export function fitLayout(blocks: readonly LayoutBlock[], budgetTokens: number, 
     const a = c + 0.5
     const all = assignByAge(blocks, a, cpt)
     const dropFirst = (k: number): Assignment => all.map((t, i) => (i < k ? null : t))
-    const size = (k: number): number => estTok(layoutLength(blocks, dropFirst(k), current, header, floor), cpt)
+    const size = (k: number): number => estTok(layoutLength(blocks, dropFirst(k), current, header, floor, spans), cpt)
     let l = 0
     let h = blocks.length
     while (l < h) {
@@ -172,7 +203,7 @@ export function fitLayout(blocks: readonly LayoutBlock[], budgetTokens: number, 
 }
 
 /** Largest age boundary a with the rendered layout within budgetTokens (layouts.layout_budget). */
-function fitByAge(blocks: readonly LayoutBlock[], budgetTokens: number, cpt: number, current: number, header: string, floor: Floor): Fit {
+function fitByAge(blocks: readonly LayoutBlock[], budgetTokens: number, cpt: number, current: number, header: string, floor: Floor, spans: Spans): Fit {
   const cands = [0]
   let age = 0
   for (let i = blocks.length - 1; i >= 0; i--) {
@@ -186,7 +217,7 @@ function fitByAge(blocks: readonly LayoutBlock[], budgetTokens: number, cpt: num
     const mid = (lo + hi) >> 1
     const a = (cands[mid] as number) + 0.5
     const asg = assignByAge(blocks, a, cpt)
-    const size = estTok(layoutLength(blocks, asg, current, header, floor), cpt)
+    const size = estTok(layoutLength(blocks, asg, current, header, floor, spans), cpt)
     if (size <= budgetTokens) {
       best = { assign: asg, a, tokens: size, dropped: 0 }
       lo = mid + 1
@@ -199,7 +230,7 @@ function fitByAge(blocks: readonly LayoutBlock[], budgetTokens: number, cpt: num
   // more are dropped, so a binary search finds the same count as dropping one at a time).
   const all = assignByAge(blocks, 0, cpt)
   const dropFirst = (k: number): Assignment => all.map((t, i) => (i < k ? null : t))
-  const fits = (k: number): boolean => estTok(layoutLength(blocks, dropFirst(k), current, header, floor), cpt) <= budgetTokens
+  const fits = (k: number): boolean => estTok(layoutLength(blocks, dropFirst(k), current, header, floor, spans), cpt) <= budgetTokens
   let l = 0
   let h = blocks.length
   while (l < h) {
@@ -208,7 +239,7 @@ function fitByAge(blocks: readonly LayoutBlock[], budgetTokens: number, cpt: num
     else l = m + 1
   }
   const asg = dropFirst(l)
-  return { assign: asg, a: 0, tokens: estTok(layoutLength(blocks, asg, current, header, floor), cpt), dropped: l }
+  return { assign: asg, a: 0, tokens: estTok(layoutLength(blocks, asg, current, header, floor, spans), cpt), dropped: l }
 }
 
 export function tierCounts(assign: Assignment): Record<string, number> {

@@ -12,6 +12,8 @@ import { logWrite, newLog, setLogTarget, type LogState } from './log'
 import { cleanFloorLine, FLOOR_SYS, FLOOR_VERSION, floorInput, scriptFloorLine } from './floor'
 import { newStats, pool, scriptTiers, summarizeWithModel, type CompleteFn, type SumStats, type Tiers } from './summaries'
 import { buildStretches, MARKER, messageFingerprints, Transcript, type Ev } from './transcript'
+import { liveState, parseGitStatus, renderState, repoRoots, type RepoStatus, type State } from './state'
+import { utcOffset } from './text'
 
 const CHUNK = 4 * 1024 * 1024
 const MAX_FAILS = 3
@@ -47,6 +49,17 @@ export type Sess = {
   swap: Swap | undefined
   /** What a compaction showed as script text, for the model to write in the background right after it. */
   catchUp: CatchUp
+  /** The plugin's version (from its plugin.json), for the log; and whether a newer one replaced it on disk. */
+  version: string
+  stale: { isChecked: boolean; isWarned: boolean }
+  /** When this plugin last asked for /compact itself (natural break where it can't compact directly). */
+  ownCompactAt: number
+  /** $.session.compact refused for good in this session (headless or SDK, like the VS Code extension). */
+  noDirectCompact: string | undefined
+  /** Folders known to hold (or not hold) a .git entry. */
+  gitDirs: Map<string, boolean>
+  /** The plugin's own folder (CLAUDE_PLUGIN_ROOT). */
+  pluginRoot: string | undefined
 }
 
 /** Blocks (by cache key) and floor lines (cache key -> model input) still to be written by the model. */
@@ -77,6 +90,12 @@ export function newSess(cfg: Config): Sess {
     pendingSkip: undefined,
     swap: undefined,
     catchUp: newCatchUp(),
+    version: 'unknown',
+    stale: { isChecked: false, isWarned: false },
+    ownCompactAt: 0,
+    noDirectCompact: undefined,
+    gitDirs: new Map(),
+    pluginRoot: undefined,
   }
 }
 
@@ -92,20 +111,46 @@ export async function setUp($: EngineInterface, s: Sess): Promise<void> {
     // keep 'unknown'
   }
   let root: string | undefined = s.cfg.cacheDir || undefined
-  if (root === undefined) {
-    try {
-      root = (await $.process.hookEnv()).CLAUDE_PLUGIN_DATA || undefined
-    } catch {
-      root = undefined
-    }
+  let env: Record<string, string> = {}
+  try {
+    env = await $.process.hookEnv()
+  } catch {
+    env = {}
   }
+  if (root === undefined) root = env.CLAUDE_PLUGIN_DATA || undefined
   s.root = root
   s.cache = newCache(root)
   setLogTarget(s.log, root, s.sessionId)
+  if (env.CLAUDE_PLUGIN_ROOT) {
+    s.pluginRoot = env.CLAUDE_PLUGIN_ROOT
+    try {
+      const pj = JSON.parse(await $.fs.read(joinPath(s.pluginRoot, '.claude-plugin', 'plugin.json'))) as { version?: unknown }
+      if (typeof pj.version === 'string') s.version = pj.version
+    } catch {
+      // keep 'unknown'
+    }
+  }
+}
+
+/**
+ * A running session keeps the plugin version it started with. When Claude Code has installed a newer
+ * one since, it marks the old folder (.orphaned_at): say so once, so an update doesn't look like it
+ * changed nothing.
+ */
+export async function checkStale($: EngineInterface, s: Sess): Promise<void> {
+  if (s.stale.isWarned || s.pluginRoot === undefined) return
+  try {
+    await $.fs.stat(joinPath(s.pluginRoot, '.orphaned_at'))
+  } catch {
+    return
+  }
+  s.stale.isWarned = true
+  await log($, s, { event: 'stale-version', version: s.version })
+  $.ui.toast(`better-compaction was updated, but this session still runs ${s.version}. Restart the session to use the new version.`)
 }
 
 export function log($: EngineInterface, s: Sess, row: Record<string, unknown>): Promise<void> {
-  return logWrite($, s.log, row)
+  return logWrite($, s.log, { ...row, version: s.version })
 }
 
 /** Daily cleanup of files past the retention time. */
@@ -398,6 +443,11 @@ function fallbackTiers(s: Sess, b: Block): Tiers {
   return { ...scriptTiers(b.events), ...(s.partial.get(keyOf(s, b)) ?? {}) }
 }
 
+/** The parts of a block the layout reads besides its summaries. */
+function layoutFields(b: Block): LayoutBlock {
+  return { stretch: b.stretch, s4: b.s4, uv: b.uv, ...(b.uvLong ? { uvLong: true } : {}), ...(b.t0 !== undefined ? { t0: b.t0, t1: b.t1 } : {}) }
+}
+
 /**
  * The finished blocks a compaction now would show as summaries and that have none yet: a first fit
  * over the live session with guessed summary sizes (the messages Claude Code keeps are not known yet).
@@ -408,7 +458,7 @@ async function likelyNeeded($: EngineInterface, s: Sess, blocks: readonly Block[
   const lbs: LayoutBlock[] = []
   for (const b of blocks) {
     const t = (await cacheGet($, s.cache, keyOf(s, b), now)) ?? s.standIns.get(keyOf(s, b))
-    lbs.push({ stretch: b.stretch, s4: b.s4, uv: b.uv, guess: guessSizes(b.rawLen), ...(t ? { light: t.light, heavy: t.heavy, line: t.line } : {}) })
+    lbs.push({ ...layoutFields(b), guess: guessSizes(b.rawLen), ...(t ? { light: t.light, heavy: t.heavy, line: t.line } : {}) })
   }
   const current = (blocks[blocks.length - 1] as Block).stretch
   const fit = fitLayout(lbs, s.cfg.budgetTokens - 3000, s.cfg.charsPerToken, current)
@@ -521,22 +571,101 @@ export async function onIdle($: EngineInterface, s: Sess): Promise<void> {
     const now = Date.now()
     if (now - s.nb.lastAt < 600000 && lv.tokens < s.nb.lastTokens + 0.05 * lv.threshold) return
     s.nb = { lastAt: now, lastTokens: lv.tokens }
+    if (s.noDirectCompact !== undefined && !s.cfg.naturalBreakCommand) return
     await log($, s, { event: 'natural-break', contextTokens: lv.tokens, threshold: lv.threshold, pct: Math.round(pct) })
     $.ui.toast(`Compacting now, at a natural break (${Math.round(pct)}% of the auto-compact point)`)
-    try {
-      await $.session.compact({})
-    } catch {
-      // Headless sessions refuse $.session.compact; /compact through the command queue works there.
-      try {
-        await $.command.run({ command: 'compact', args: '' })
-      } catch (err) {
-        await log($, s, { event: 'natural-break-error', error: errText(err) })
-      }
-    }
+    await naturalCompact($, s)
   } catch (err) {
     await log($, s, { event: 'idle-error', error: errText(err) })
   } finally {
     s.idle.isRunning = false
+  }
+}
+
+/**
+ * Compacts at a natural break. $.session.compact first: it runs like Claude Code's own compaction. A
+ * headless or SDK session refuses it for good (the VS Code extension runs Claude Code as one, and there
+ * a compaction can only run as a /compact prompt), so there the plugin sends /compact itself, which
+ * shows as a prompt row. Any other refusal is logged and nothing else is tried.
+ */
+export async function naturalCompact($: EngineInterface, s: Sess): Promise<void> {
+  if (s.noDirectCompact === undefined) {
+    try {
+      await $.session.compact({})
+      return
+    } catch (err) {
+      const why = errText(err)
+      if (!/headless|\bSDK\b|\(-p\b/i.test(why)) {
+        await log($, s, { event: 'natural-break-error', stage: 'session.compact', error: why })
+        return
+      }
+      s.noDirectCompact = why
+      await log($, s, { event: 'natural-break-direct-refused', error: why, fallback: s.cfg.naturalBreakCommand ? 'command' : 'none' })
+    }
+  }
+  if (!s.cfg.naturalBreakCommand) return
+  s.ownCompactAt = Date.now()
+  try {
+    await $.command.run({ command: 'compact', args: '' })
+  } catch (err) {
+    s.ownCompactAt = 0
+    await log($, s, { event: 'natural-break-error', stage: 'command', error: errText(err) })
+  }
+}
+
+/** Who started a compaction, for the log: Claude Code's trigger, or the plugin's natural break. */
+function startedBy(s: Sess, trigger: string): string {
+  if (trigger === 'plugin') return 'natural-break'
+  if (trigger === 'manual' && s.ownCompactAt > 0 && Date.now() - s.ownCompactAt < 300000) {
+    s.ownCompactAt = 0
+    return 'natural-break (/compact sent by the plugin)'
+  }
+  return trigger === 'manual' ? 'user' : trigger
+}
+
+// ---------------------------------------------------------------------------------------------
+// Where things stand
+
+/** The state at this compaction, from every event of the conversation (the kept messages too). */
+function stateNow(s: Sess, cut: Cut, now: number): State {
+  const events: Ev[] = []
+  for (const st of cut.stretches) for (const e of st) events.push(e)
+  const t = s.tx?.t
+  if (t === undefined) return liveState(events, new Map(), now)
+  return liveState(events, t.done, now, t.marks, t.marks.results)
+}
+
+/** git status in the repos the session edited files in (at most 3, 3 s each); a repo that fails is left out. */
+async function gitStatus($: EngineInterface, s: Sess, st: State): Promise<{ repos: RepoStatus[]; ms: number }> {
+  const t0 = Date.now()
+  if (st.edited.length === 0) return { repos: [], ms: 0 }
+  const hasGit = async (d: string): Promise<boolean> => {
+    const k = d.toLowerCase()
+    const known = s.gitDirs.get(k)
+    if (known !== undefined) return known
+    let ok = false
+    try {
+      await $.fs.stat(joinPath(d, '.git'))
+      ok = true
+    } catch {
+      ok = false
+    }
+    s.gitDirs.set(k, ok)
+    return ok
+  }
+  try {
+    const roots = await repoRoots(st.edited, hasGit)
+    const got = await Promise.all(roots.map(async root => {
+      try {
+        const r = await $.process.run(['git', '--no-optional-locks', '-c', 'core.quotePath=false', '-C', root, 'status', '--porcelain=v1', '-b', '--untracked-files=normal'], { timeoutMs: 3000 })
+        return r.exitCode === 0 ? parseGitStatus(root, r.stdout, st.edited) : undefined
+      } catch {
+        return undefined
+      }
+    }))
+    return { repos: got.filter((r): r is RepoStatus => r !== undefined), ms: Date.now() - t0 }
+  } catch {
+    return { repos: [], ms: Date.now() - t0 }
   }
 }
 
@@ -684,8 +813,19 @@ async function history($: EngineInterface, e: SessionCompactInput, kept: readonl
 
   const tailTokens = Math.floor(keptChars(kept) / cpt) + 60
   const frame = frameText(s.tx?.path ?? '', e.instructions, s.cfg.recall)
-  const layoutBudget = cfg.budgetTokens - tailTokens - Math.floor(frame.length / cpt)
+  let layoutBudget = cfg.budgetTokens - tailTokens - Math.floor(frame.length / cpt)
   if (layoutBudget < MIN_LAYOUT_TOKENS) throw new Fallback('tail-too-big', `${tailTokens} tokens kept`)
+  // Where things stand: facts from the transcript now, git in the background while the layout is prepared.
+  // A failure here only costs the block, never the history.
+  const now0 = Date.now()
+  let stateError: string | undefined
+  let st: State | undefined
+  try {
+    st = cfg.stateBlock ? stateNow(s, cut, now0) : undefined
+  } catch (err) {
+    stateError = errText(err)
+  }
+  const gitP = st !== undefined && cfg.stateGit ? gitStatus($, s, st) : Promise.resolve({ repos: [] as RepoStatus[], ms: 0 })
 
   const current = cut.stretches.length - 1
   const hist = cut.stretches.map((ev, i) => (i === current ? ev.slice(0, cut.index) : ev))
@@ -697,7 +837,7 @@ async function history($: EngineInterface, e: SessionCompactInput, kept: readonl
   // Only blocks inside the horizon can show; older ones are left to the stand-ins (and get dropped).
   const horizon = new Set(withinHorizon(s, blocks))
   const keyAt = (i: number): string => keyOf(s, blocks[i] as Block)
-  const lbs: LayoutBlock[] = blocks.map(b => ({ stretch: b.stretch, s4: b.s4, uv: b.uv, guess: guessSizes(b.rawLen) }))
+  const lbs: LayoutBlock[] = blocks.map(b => ({ ...layoutFields(b), guess: guessSizes(b.rawLen) }))
   const fill = async (i: number): Promise<boolean> => {
     const lb = lbs[i] as LayoutBlock
     if (lb.light !== undefined) return true
@@ -711,6 +851,16 @@ async function history($: EngineInterface, e: SessionCompactInput, kept: readonl
     return true
   }
   for (let i = 0; i < lbs.length; i++) await fill(i)
+  const header = blocks.some(b => b.t0 !== undefined) ? `${HDR_TIERS} Times are local (UTC${utcOffset(now0)}).` : HDR_TIERS
+  const git = await gitP
+  let stateText = ''
+  try {
+    stateText = st !== undefined ? renderState(st, git.repos) : ''
+  } catch (err) {
+    stateError = errText(err)
+  }
+  if (stateText) layoutBudget -= Math.floor((stateText.length + 2) / cpt)
+  if (layoutBudget < MIN_LAYOUT_TOKENS) throw new Fallback('tail-too-big', `${tailTokens} tokens kept, state ${stateText.length} chars`)
 
   // Blocks with no summary get fallback tiers (script text), then the fit uses real sizes only.
   const withFallback = (): { lbs: LayoutBlock[]; standIn: Set<number> } => {
@@ -726,10 +876,10 @@ async function history($: EngineInterface, e: SessionCompactInput, kept: readonl
   // blocks with no summary yet.
   let fl = await stretchFloor($, s, blocks, current, deadline, false)
   let q = withFallback()
-  let fit = fitLayout(q.lbs, layoutBudget, cpt, current, HDR_TIERS, fl.floor)
+  let fit = fitLayout(q.lbs, layoutBudget, cpt, current, header, fl.floor)
   // Script text is longer than a summary, so it can push the oldest blocks out. The layout with
   // summary-sized guesses says how many would go anyway.
-  const guessFit = fitLayout(lbs, layoutBudget, cpt, current, HDR_TIERS, fl.floor)
+  const guessFit = fitLayout(lbs, layoutBudget, cpt, current, header, fl.floor)
   const quick = {
     blocks: [...q.standIn].filter(i => fit.assign[i] !== null && fit.assign[i] !== 'S4' && horizon.has(blocks[i] as Block)).length,
     floors: fl.todo.length,
@@ -743,7 +893,7 @@ async function history($: EngineInterface, e: SessionCompactInput, kept: readonl
     // Floor lines are written alongside the block summaries (both stop at the deadline).
     const floorP = stretchFloor($, s, blocks, current, deadline, true)
     for (let round = 0; round < 3; round++) {
-      const f = fitLayout(lbs, layoutBudget, cpt, current)
+      const f = fitLayout(lbs, layoutBudget, cpt, current, header)
       const need = f.assign.map((t, i) => (t !== null && t !== 'S4' && (lbs[i] as LayoutBlock).light === undefined && horizon.has(blocks[i] as Block) ? i : -1)).filter(i => i >= 0)
       if (need.length === 0 || Date.now() > deadline) break
       // Newest first: they show with the most detail, so they matter most if time runs out.
@@ -759,14 +909,14 @@ async function history($: EngineInterface, e: SessionCompactInput, kept: readonl
     }
     fl = await floorP
     q = withFallback()
-    fit = fitLayout(q.lbs, layoutBudget, cpt, current, HDR_TIERS, fl.floor)
+    fit = fitLayout(q.lbs, layoutBudget, cpt, current, header, fl.floor)
   }
   const standIn = q.standIn
   // Stand-ins that actually show (a block shown in full needs no summary).
   const shownStandIns = [...standIn].filter(i => fit.assign[i] !== null && fit.assign[i] !== 'S4')
   const standInsUsed = shownStandIns.length
-  const layout = renderLayout(q.lbs, fit.assign, current, HDR_TIERS, fl.floor)
-  const text = frame + layout
+  const layout = renderLayout(q.lbs, fit.assign, current, header, fl.floor)
+  const text = frame + layout + (stateText ? '\n\n' + stateText : '')
   const total = Math.floor(text.length / cpt) + tailTokens
   if (total > cfg.budgetTokens || cfg.debugForceFallback === 'overrun') throw new Fallback('overrun', `${total} > ${cfg.budgetTokens}`)
 
@@ -812,6 +962,7 @@ async function history($: EngineInterface, e: SessionCompactInput, kept: readonl
     standInsUsed,
     catchUp: queued,
     usedKeys: usedKeys.length,
+    state: st === undefined ? (stateError ? { error: stateError } : null) : { ...(stateError ? { error: stateError } : {}), chars: stateText.length, running: st.running.length, scheduled: st.scheduled.length, repos: git.repos.length, asked: st.asked.length, gitMs: git.ms },
   }
   // Keep the entries this compaction used from expiring, later and off the hook's clock.
   $.clock.after(1000, () => {
@@ -877,7 +1028,7 @@ async function compactSkip($: EngineInterface, e: SessionCompactInput, next: (e:
     if (cfg.debugForceFallback === 'timeout') await new Promise<void>(() => undefined)
     const result = assembleSkip(s.pendingSkip, core, s)
     s.pendingSkip = undefined
-    await log($, s, { event: 'compact', mode: 'skip', trigger: e.trigger, ms: Date.now() - t0, coreMs, tailMessages: tail.length, summarizer: cfg.summarizer, ...built.info })
+    await log($, s, { event: 'compact', mode: 'skip', trigger: e.trigger, startedBy: startedBy(s, e.trigger), ms: Date.now() - t0, coreMs, tailMessages: tail.length, summarizer: cfg.summarizer, ...built.info })
     kickCatchUp($, s)
     return result
   } catch (err) {
@@ -930,6 +1081,7 @@ export async function compactHook($: EngineInterface, e: SessionCompactInput, ne
     await log($, s, {
       event: 'compact',
       trigger: e.trigger,
+      startedBy: startedBy(s, e.trigger),
       ms: Date.now() - t0,
       coreMs,
       coreTokensBefore: core.tokensBefore ?? null,

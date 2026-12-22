@@ -11,7 +11,7 @@ import type { EngineInterface, Register, Timer } from 'claude-code'
 import { fullOutputFile, trimBashOutput } from './lib/bashtrim'
 import { joinPath } from './lib/cache'
 import { readConfig } from './lib/config'
-import { assembleSkip, compactHook, kickCatchUp, log, maybeCleanup, newSess, onIdle, prepare, setUp, takeSwap, type Sess } from './lib/engine'
+import { assembleSkip, checkStale, compactHook, kickCatchUp, log, maybeCleanup, newSess, onIdle, prepare, setUp, takeSwap, type Sess } from './lib/engine'
 import { engineFs, projectsDirOf, recall, RECALL_DESCRIPTION, RECALL_SCHEMA, RECALL_TOOL, updateIndex, type RecallInput } from './lib/recall'
 
 const RECALL_FULL = `mcp__better-compaction__${RECALL_TOOL}`
@@ -97,6 +97,7 @@ export const register: Register = (on, options) => {
       $.clock.after(3000, () => {
         void (async () => {
           await setUp($, s)
+          await checkStale($, s).catch(() => undefined)
           await maybeCleanup($, s).catch(() => undefined)
           await prepare($, s, 'start')
         })()
@@ -168,6 +169,7 @@ export const register: Register = (on, options) => {
   on('session.state', async ($, e, next) => {
     const r = await next(e)
     if (e.status === 'idle' && s.cfg.enabled) {
+      if (s.isSetUp) void checkStale($, s).catch(() => undefined)
       idleTimer?.cancel()
       idleTimer = $.clock.after(1500, () => void onIdle($, s))
     }

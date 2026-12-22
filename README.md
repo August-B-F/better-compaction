@@ -7,25 +7,27 @@ I hate the built-in compaction, Claude basically turns into a new agent after it
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/recall-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/recall-light.svg">
-  <img alt="Share of quiz questions answered right after a compaction. Built-in compaction 51%, better-compaction 77%, no compaction (full history) 93%" src="docs/recall-light.svg">
+  <img alt="Share of quiz questions answered right after a compaction. Built-in compaction 51%, better-compaction 79%, no compaction (full history) 93%" src="docs/recall-light.svg">
 </picture>
 
 ## how it works
 
-When Claude Code compacts, the plugin rebuilds the history from the full transcript and swaps it in instead of the summary. There's one block per message you sent. New blocks stay as they were (no thinking, tool output cut to a short stub) and old ones get summarized by Sonnet in the background, shorter the older they are. Your own messages are always kept. It all fits in 45k tokens and gets rebuilt from scratch every time, so the 3rd compaction isn't a summary of a summary. In really long sessions the oldest blocks stop fitting, so every older part between two compactions keeps one line about what happened in it.
+When Claude Code compacts, the plugin rebuilds the history from the full transcript and swaps it in instead of the summary. There's one block per message you sent. New blocks stay as they were (no thinking, tool output cut to a short stub) and old ones get summarized by Sonnet in the background, shorter the older they are. Your own messages are always kept whole, only big pasted text gets shortened. Every part has its dates on it. It all fits in 45k tokens and gets rebuilt from scratch every time, so the 3rd compaction isn't a summary of a summary. In really long sessions the oldest blocks stop fitting, so every older part between two compactions keeps one line about what happened in it.
+
+At the end there's a short where-things-stand part. It lists what's still running in the background, what's scheduled, which files the session changed that aren't committed yet and what Claude last asked you. That part comes straight from the transcript and `git status`, no model, so it doesn't guess. On 36 real points from my sessions the questions about what was still running went from 68% right to 90%.
 
 It also compacts when you're idle and close to the limit instead of in the middle of something. If anything breaks you just get the normal compaction. Huge Bash output gets trimmed too and the full thing saved to a file, you can turn that off.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/by-type-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/by-type-light.svg">
-  <img alt="Recall by kind of question, built-in vs better-compaction. Facts 53 vs 78, your rules 67 vs 80, decisions 29 vs 77, failed attempts 38 vs 66, open tasks 54 vs 78, current step 76 vs 90" src="docs/by-type-light.svg">
+  <img alt="Recall by kind of question, built-in vs better-compaction. Facts 53 vs 80, your rules 67 vs 81, decisions 29 vs 78, failed attempts 41 vs 70, open tasks 55 vs 79, current step 72 vs 87" src="docs/by-type-light.svg">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/by-age-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/by-age-light.svg">
-  <img alt="Recall by how old the info is, built-in vs better-compaction. Oldest third of the stretch 40 vs 73, middle third 57 vs 82, newest third 69 vs 85, one compaction earlier 14 vs 65, two compactions earlier 11 vs 53" src="docs/by-age-light.svg">
+  <img alt="Recall by how old the info is, built-in vs better-compaction. Oldest third of the stretch 41 vs 78, middle third 56 vs 83, newest third 70 vs 84, one compaction earlier 13 vs 66, two compactions earlier 10 vs 47" src="docs/by-age-light.svg">
 </picture>
 
 ## cost and speed
@@ -62,7 +64,7 @@ The numbers behind the charts are in [docs/data](docs/data) and `python docs/mak
 
 The VS Code extension uses the same config so that covers it too. For `claude -p` or Docker run `claude plugin install better-compaction --marketplace August-B-F/better-compaction` in the image, or use `--plugin-dir`.
 
-I use it daily in VS Code on Windows, and it runs headless in Docker on Linux too. Tested on Claude Code 2.1.348. Haven't tried the desktop app yet.
+I use it daily in VS Code on Windows, and it runs headless in Docker on Linux too. Tested on Claude Code 2.1.355. Haven't tried the desktop app yet.
 
 ## settings
 
@@ -74,10 +76,13 @@ I use it daily in VS Code on Windows, and it runs headless in Docker on Linux to
 | `skipBuiltinSummary` | on | skip Claude Code's own full summary so compaction takes seconds, off = wait for it every time |
 | `naturalBreak` | on | compact when idle and near the limit |
 | `naturalBreakPercent` | 90 | how near |
+| `naturalBreakCommand` | on | where Claude Code won't let a plugin compact by itself (the VS Code extension, `-p`) it sends `/compact`, which shows as a prompt row, off = wait for Claude Code's own auto-compaction there |
 | `prepareInBackground` | on | write summaries in the background |
 | `prepareFromPercent` | 50 | start writing them at this % of the limit |
 | `compactWaitSeconds` | 120 | max wait for missing summaries, 0 = never wait |
 | `quickCompactMax` | 1 | up to this many missing summaries it doesn't wait for, 0 = always wait |
+| `stateBlock` | on | the where-things-stand part at the end |
+| `stateGit` | on | its git part, `git status` in the repos the session edited |
 | `bashTrim` | on | trim long Bash output, full output goes to a file |
 | `bashTrimChars` | 10000 | trim above this many characters |
 | `charsPerToken` | 2.4 | for size estimates |
@@ -90,7 +95,7 @@ There's also a recall tool. Claude can search every earlier chat on your machine
 
 ## what it reads, writes and sends
 
-It reads your Claude Code transcripts, the current one for compaction and all of them for the recall index. It never changes them.
+It reads your Claude Code transcripts, the current one for compaction and all of them for the recall index. It never changes them. For the where-things-stand part it runs `git status` in the repos the session edited files in. That's read only, turn it off with `stateGit`.
 
 It writes summaries, the recall index, its logs and full copies of trimmed Bash output to its data folder, `plugins/data/` in your Claude config folder unless you set `cacheDir`. Stuff not used for `retentionDays` gets deleted.
 

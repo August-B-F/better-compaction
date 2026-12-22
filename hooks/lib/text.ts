@@ -139,3 +139,55 @@ export function estTokens(s: string | number, charsPerToken: number): number {
   const n = typeof s === 'number' ? s : s.length
   return Math.floor(n / charsPerToken)
 }
+
+// ---------------------------------------------------------------------------------------------
+// Times (local, as the user saw them) and the user's own words
+
+const pad2 = (n: number): string => String(n).padStart(2, '0')
+
+/** 'YYYY-MM-DD HH:MM' in local time. */
+export function fmtTime(ms: number): string {
+  const d = new Date(ms)
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+}
+
+/** A time range: 'YYYY-MM-DD HH:MM to HH:MM' within one day, else both in full. */
+export function fmtRange(a: number, b: number): string {
+  const x = fmtTime(a)
+  const y = fmtTime(b)
+  if (x === y) return x
+  return x.slice(0, 10) === y.slice(0, 10) ? `${x} to ${y.slice(11)}` : `${x} to ${y}`
+}
+
+/** The local offset from UTC at `ms`, as '+01:00'. */
+export function utcOffset(ms: number): string {
+  const off = -new Date(ms).getTimezoneOffset()
+  const s = off < 0 ? '-' : '+'
+  const a = Math.abs(off)
+  return `${s}${pad2(Math.floor(a / 60))}:${pad2(a % 60)}`
+}
+
+/** An ISO timestamp as milliseconds, or undefined. */
+export function parseTs(v: unknown): number | undefined {
+  if (typeof v !== 'string' || v === '') return undefined
+  const t = Date.parse(v)
+  return Number.isFinite(t) ? t : undefined
+}
+
+const PASTE_RE = /(<pasted_content(?:\s+id="[^"]*")?>)([\s\S]*?)(<\/pasted_content(?:\s+id="[^"]*")?>)/g
+/** Pasted text longer than this is shortened (start and end kept); the user's own typing never is. */
+export const PASTE_MAX = 1000
+
+/**
+ * The user's message as the history shows it: everything they typed, whole. Only text inside
+ * <pasted_content> blocks over PASTE_MAX characters is shortened, to its start and end.
+ */
+export function userShown(text: string): string {
+  if (!text.includes('<pasted_content')) return text
+  return text.replace(PASTE_RE, (all, open: string, body: string, close: string) => {
+    if (body.length <= PASTE_MAX) return all
+    const head = body.slice(0, 600)
+    const tail = body.slice(body.length - 250)
+    return `${open}${head}\n...[${body.length - 850} chars of pasted text cut]...\n${tail}${close}`
+  })
+}

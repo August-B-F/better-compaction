@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.9
+
+- New where-things-stand part at the end of the history. It lists the background agents and jobs with no finish seen yet, what's scheduled, the files this session changed that git still shows as uncommitted, and the questions in Claude's last reply. It all comes from the transcript and `git status`, no model, so it doesn't guess. If it can't tell, it leaves that bit out. On 36 real points the questions about what was still running went from 68% right to 90%. Turn it off with `stateBlock`, or just the git part with `stateGit`.
+- Your typed messages never get cut anymore. Before, a long one lost its middle, and one of mine lost about 1,300 characters. Only pasted text over 1,000 characters gets shortened now.
+- Every stretch header has its dates and every block line its date and time.
+- In the VS Code extension the idle compaction can't compact by itself. The extension runs Claude Code as an SDK session and plugins aren't allowed to start a compaction there, so it sends `/compact`, which shows as a prompt row. That was already happening, now the log says why, once. Other errors get logged and don't send `/compact` anymore. Turn `naturalBreakCommand` off and those sessions wait for Claude Code's own auto-compaction instead.
+- A toast when a session still runs an older plugin version than the installed one. One of my sessions was still on 0.1.1 after I updated, which is why its compactions looked off. Log rows have the version on them now.
+- Recall quiz the same as 0.1.8 (78.6 vs 78.3, that's noise). Picking up after a compaction got a bit better, the judge preferred 0.1.9 in 158 of 432 tries and 0.1.8 in 121, the rest were ties. Compaction time is the same, the new part adds about 20 ms.
+
 ## 0.1.8
 
 - A compaction doesn't wait for Sonnet anymore when only one summary or stretch line is missing. That one gets a quick script version and Sonnet writes the real one right after, so the next compaction has it. For 3 of my last 5 compactions that's 2 to 4 s instead of 15 to 21 s. The other 2 had a lot missing and still wait like before, up to `compactWaitSeconds`. I ran the recall quiz on it first. Not waiting for one missing summary scored the same as waiting (0.2 points lower, that's noise), not waiting for seven lost 2 points overall and 11 on the oldest part. So it only skips the wait for one. The new `quickCompactMax` setting changes that number, 0 waits every time like 0.1.7.

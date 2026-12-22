@@ -1,6 +1,6 @@
 {
   "name": "better-compaction",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Changes what Claude keeps when it auto-compacts. Recent chat stays word for word, older stuff gets squeezed more the older it is. Adds a recall tool to search your old chats. Falls back to the built-in compaction on any error.",
   "author": { "name": "August-B-F" },
   "homepage": "https://github.com/August-B-F/better-compaction",
@@ -14,6 +14,9 @@
     "charsPerToken": { "type": "number", "title": "Characters per token", "description": "Used to estimate sizes. 2.4 fits typical coding sessions.", "default": 2.4 },
     "naturalBreak": { "type": "boolean", "title": "Compact at a natural break", "description": "When the session goes idle and the context is past the share below, compact then instead of mid-task.", "default": true },
     "naturalBreakPercent": { "type": "number", "title": "Natural break at (% of auto-compact point)", "description": "Share of the auto-compact point at which an idle session is compacted.", "default": 90 },
+    "naturalBreakCommand": { "type": "boolean", "title": "Natural break by sending /compact", "description": "Where Claude Code won't let a plugin compact by itself (the VS Code extension and other SDK or -p sessions), the natural break sends /compact, which shows as a prompt row in the chat. Off means those sessions wait for Claude Code's own auto-compaction instead.", "default": true },
+    "stateBlock": { "type": "boolean", "title": "Where things stand", "description": "A short block at the end of the rebuilt history with what's still running in the background, what's scheduled, what isn't committed and what Claude last asked you. Built from the transcript and git, no model.", "default": true },
+    "stateGit": { "type": "boolean", "title": "Where things stand: git status", "description": "Runs git status (read only) in the repos this session edited files in, to list what isn't committed.", "default": true },
     "prepareInBackground": { "type": "boolean", "title": "Prepare summaries in the background", "description": "Write summaries of finished blocks while the session is idle or working, so compaction itself is quick.", "default": true },
     "prepareFromPercent": { "type": "number", "title": "Start preparing at (% of auto-compact point)", "description": "Background summaries start once the context is past this share of the auto-compact point.", "default": 50 },
     "compactWaitSeconds": { "type": "number", "title": "Max wait for summaries at compaction (seconds)", "description": "When more than a little is missing (see the next setting), a compaction waits up to this long for the summary model. 0 never waits.", "default": 120 },

@@ -1,4 +1,4 @@
 variant,label,recall_pct
 builtin,Built-in compaction,51
-better,better-compaction,77
+better,better-compaction,79
 full,No compaction (full history),93

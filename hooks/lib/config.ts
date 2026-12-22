@@ -11,6 +11,16 @@ export type Config = {
   charsPerToken: number
   naturalBreak: boolean
   naturalBreakPercent: number
+  /**
+   * Where Claude Code doesn't let a plugin compact directly (headless and SDK sessions, which is how the
+   * VS Code extension runs it), compact at a natural break by sending /compact, which shows as a prompt
+   * row. Off: there the plugin waits for Claude Code's own auto-compaction.
+   */
+  naturalBreakCommand: boolean
+  /** The "where things stand" block at the end of the history (running, scheduled, not committed, asked). */
+  stateBlock: boolean
+  /** Its git part: git status in the repos the session edited files in. */
+  stateGit: boolean
   prepareInBackground: boolean
   prepareFromPercent: number
   /**
@@ -56,6 +66,9 @@ export const DEFAULTS: Config = {
   charsPerToken: 2.4,
   naturalBreak: true,
   naturalBreakPercent: 90,
+  naturalBreakCommand: true,
+  stateBlock: true,
+  stateGit: true,
   prepareInBackground: true,
   prepareFromPercent: 50,
   compactWaitSeconds: 120,
@@ -95,6 +108,9 @@ export function readConfig(options: Readonly<Record<string, unknown>> | undefine
     charsPerToken: num(o.charsPerToken, DEFAULTS.charsPerToken, 1.5, 5),
     naturalBreak: bool(o.naturalBreak, DEFAULTS.naturalBreak),
     naturalBreakPercent: num(o.naturalBreakPercent, DEFAULTS.naturalBreakPercent, 10, 100),
+    naturalBreakCommand: bool(o.naturalBreakCommand, DEFAULTS.naturalBreakCommand),
+    stateBlock: bool(o.stateBlock, DEFAULTS.stateBlock),
+    stateGit: bool(o.stateGit, DEFAULTS.stateGit),
     prepareInBackground: bool(o.prepareInBackground, DEFAULTS.prepareInBackground),
     prepareFromPercent: num(o.prepareFromPercent, DEFAULTS.prepareFromPercent, 0, 100),
     compactWaitSeconds: num(o.compactWaitSeconds, DEFAULTS.compactWaitSeconds, 0, 600),

@@ -11,8 +11,9 @@
 // - Each event is rendered once, at parse time, in both forms the layout needs (cleaned S4 line and
 //   the raw form the summariser reads), so the raw text can be dropped once a block is summarised.
 
-import { capText, fullInput, shortInput, strip, stubFirstLast } from './text'
+import { capText, fullInput, parseTs, shortInput, strip, stubFirstLast, userShown } from './text'
 import { hashText } from './hash'
+import { markDone, noteFacts, resultFacts, useFacts, type DoneMap, type NoteFacts, type ResultFacts, type UseFacts, newMarks, type TxMarks } from './state'
 
 /** The first line of every history message this plugin builds; rows that start with it are skipped. */
 export const MARKER = '[[compacted-history:v1]]'
@@ -43,6 +44,14 @@ export type Ev = {
   tool?: string
   /** What a tool call touched: a file path, a command's first line, a URL or a pattern. */
   touch?: string
+  /** When the row was written (ms). */
+  ts?: number
+  /** tool_use / tool_result: the tool call's id. */
+  id?: string
+  /** What the state block needs from a tool call, a tool result or a notice (state.ts). */
+  use?: UseFacts
+  result?: ResultFacts
+  note?: NoteFacts
 }
 
 export type Row = {
@@ -104,12 +113,18 @@ export function rawHashOf(e: Ev): string {
 
 const imgNote = (n: number): string => (n ? `\n[${n} image(s) attached]` : '')
 
+/**
+ * A typed user message. The cleaned log keeps it whole. The copy in front of a summary (uv) keeps
+ * everything typed and shortens only long pasted text (text.ts userShown). The summariser's raw copy
+ * is capped as before.
+ */
 export function userEvent(uuid: string, text: string, nImages: number, queued: boolean): Ev {
   const q = queued ? ' (sent while you were working)' : ''
+  const shown = userShown(text)
   return makeEvent('user', uuid, `\n### USER${q}:\n` + capText(text, 20000) + imgNote(nImages), `\n### USER${q}:\n` + text + imgNote(nImages),
     fingerprint('user', '', text), {
       queued,
-      uv: `USER${queued ? ' (while agent worked)' : ''} (verbatim): ` + capText(text, 2000) + (nImages ? ` [${nImages} image(s)]` : ''),
+      uv: `USER${queued ? ' (while agent worked)' : ''} (verbatim): ` + shown + (nImages ? ` [${nImages} image(s)]` : ''),
     })
 }
 
@@ -134,20 +149,24 @@ export function toolTouch(name: string, input: unknown): string | undefined {
 }
 
 export function toolUseEvent(uuid: string, id: string, name: string, input: unknown): Ev {
+  const use = useFacts(name, input)
   return makeEvent('tool_use', uuid, `\n[tool call ${name}] ` + fullInput(name, input, 6000), `[tool ${name}] ` + shortInput(name, input, 300),
-    fingerprint('tool_use', id, ''), { tool: name, touch: toolTouch(name, input) })
+    fingerprint('tool_use', id, ''), { tool: name, touch: toolTouch(name, input), id, ...(use ? { use } : {}) })
 }
 
-export function toolResultEvent(uuid: string, id: string, name: string, text: string, isError: boolean, nImages: number): Ev {
+/** `use`: the facts of the call this result answers (state.ts), when known. */
+export function toolResultEvent(uuid: string, id: string, name: string, text: string, isError: boolean, nImages: number, use?: UseFacts): Ev {
   const tag = isError ? 'ERROR ' : ''
   const im = nImages ? ` [+${nImages} image(s)]` : ''
+  const result = resultFacts(name, text, isError, use)
   return makeEvent('tool_result', uuid, `[${tag}result ${name}${im}]\n` + capText(text, 12000), stubFirstLast(name, text, isError, nImages),
-    fingerprint('tool_result', id, ''))
+    fingerprint('tool_result', id, ''), { id, ...(result ? { result } : {}) })
 }
 
 export function notificationEvent(uuid: string, text: string): Ev {
+  const note = noteFacts(text)
   return makeEvent('notification', uuid, '\n[background task notification]\n' + capText(text, 4000),
-    '[background task notification] ' + capText(text, 600), fingerprint('notification', '', text))
+    '[background task notification] ' + capText(text, 600), fingerprint('notification', '', text), note ? { note } : undefined)
 }
 
 export function commandEvent(uuid: string, text: string): Ev {
@@ -165,8 +184,18 @@ function userTextEvent(uuid: string, txt: string, nImages: number): Ev | undefin
   return userEvent(uuid, txt, nImages, false)
 }
 
-/** Events of one transcript row (ctxlib.row_events). `names` maps tool_use ids to tool names. */
-export function rowEvents(d: Json, names: Map<string, string>): Ev[] {
+/**
+ * Events of one transcript row (ctxlib.row_events). `names` maps tool_use ids to tool names; `uses`
+ * (optional) to the facts of those calls, for their results. Every event gets the row's time.
+ */
+export function rowEvents(d: Json, names: Map<string, string>, uses?: Map<string, UseFacts>): Ev[] {
+  const ev = rowEventsAt(d, names, uses)
+  const ts = parseTs(d.timestamp)
+  if (ts !== undefined) for (const e of ev) e.ts = ts
+  return ev
+}
+
+function rowEventsAt(d: Json, names: Map<string, string>, uses?: Map<string, UseFacts>): Ev[] {
   const ev: Ev[] = []
   const uuid = s(d.uuid)
   const t = d.type
@@ -180,7 +209,9 @@ export function rowEvents(d: Json, names: Map<string, string>): Ev[] {
         const id = s(b.id)
         const name = s(b.name) || '?'
         names.set(id, name)
-        ev.push(toolUseEvent(uuid, id, name, b.input))
+        const e = toolUseEvent(uuid, id, name, b.input)
+        if (e.use && uses) uses.set(id, e.use)
+        ev.push(e)
       }
     }
   } else if (t === 'user') {
@@ -191,7 +222,7 @@ export function rowEvents(d: Json, names: Map<string, string>): Ev[] {
         if (!isObj(b) || b.type !== 'tool_result') continue
         const [txt, nimg] = toolResultText(b.content)
         const id = s(b.tool_use_id)
-        ev.push(toolResultEvent(uuid, id, names.get(id) ?? '?', txt, Boolean(b.is_error), nimg))
+        ev.push(toolResultEvent(uuid, id, names.get(id) ?? '?', txt, Boolean(b.is_error), nimg, uses?.get(id)))
       }
       return ev
     }
@@ -215,6 +246,11 @@ export function rowEvents(d: Json, names: Map<string, string>): Ev[] {
 
 const WANTED = new Set(['user', 'assistant', 'attachment', 'system'])
 
+/** A notice or status that says the task is over (not a progress or monitor event). */
+function isEnd(status: string): boolean {
+  return status !== '' && !['running', 'progress', 'started', 'event', 'pending', 'in_progress'].includes(status.toLowerCase())
+}
+
 /**
  * Incremental transcript state: feed it text as the file grows. Only rows of the four kinds the
  * conversation is made of are parsed; request records and other bookkeeping lines are skipped
@@ -224,6 +260,13 @@ export class Transcript {
   rows = new Map<string, Row>()
   last: string | undefined
   names = new Map<string, string>()
+  /** Facts of the tool calls the state block cares about, by tool_use id. */
+  uses = new Map<string, UseFacts>()
+  /** Ends of background tasks seen anywhere in the file (a notice can land off the chain): id -> time. */
+  done: DoneMap = new Map()
+  /** What else the state block reads: compaction times, Claude Code's task_status rows, restarts. */
+  marks: TxMarks = newMarks()
+  private version = ''
   private leftover = ''
   parsedLines = 0
   badLines = 0
@@ -241,7 +284,9 @@ export class Transcript {
     if (line.length < 2 || line.charCodeAt(0) !== 123) return
     if (line.startsWith('{"type":"')) {
       const end = line.indexOf('"', 9)
-      if (!WANTED.has(line.slice(9, end))) return
+      const type = line.slice(9, end)
+      if (type === 'queue-operation' && line.includes('task-notification')) this.queuedNotice(line)
+      if (!WANTED.has(type)) return
     }
     let d: unknown
     try {
@@ -260,10 +305,51 @@ export class Transcript {
       parent: s(d.parentUuid) || undefined,
       logicalParent: s(d.logicalParentUuid) || undefined,
       isBoundary,
-      events: isBoundary ? [] : rowEvents(d, this.names),
+      events: isBoundary ? [] : rowEvents(d, this.names, this.uses),
     }
     this.rows.set(uuid, row)
     this.last = uuid
+    this.noteEnds(d, row.events)
+    // Every launch and schedule in the file, on the conversation's chain or not (the result of one of
+    // several parallel tool calls sits off it, as does a rewound branch; the task runs all the same).
+    for (const e of row.events) if (e.kind === 'tool_result' && e.result !== undefined && !e.result.answered) this.marks.results.push(e)
+    const ts = parseTs(d.timestamp)
+    if (isBoundary && ts !== undefined) this.marks.bounds.push(ts)
+    // Rows from a new Claude Code version mean a new process: background tasks of the old one are gone.
+    const v = s(d.version)
+    if (v) {
+      if (this.version && v !== this.version && ts !== undefined) this.marks.restarts.push(ts)
+      this.version = v
+    }
+  }
+
+
+
+  /** Records the ends a row reports: notices, stopped tasks, task_status attachments. */
+  private noteEnds(d: Json, events: readonly Ev[]): void {
+    const ts = parseTs(d.timestamp)
+    for (const e of events) {
+      if (e.note && isEnd(e.note.status)) for (const id of e.note.ids) markDone(this.done, id, ts)
+      if (e.result?.stopped) markDone(this.done, e.result.stopped, ts)
+    }
+    if (d.type === 'attachment' && isObj(d.attachment) && d.attachment.type === 'task_status') {
+      const a = d.attachment
+      if (isEnd(s(a.status))) markDone(this.done, s(a.taskId), ts)
+      if (ts !== undefined && s(a.taskId)) this.marks.statuses.push({ id: s(a.taskId), status: s(a.status).toLowerCase(), ts })
+    }
+  }
+
+  /** A notice queued while a turn or a compaction ran: its row may never join the chain. */
+  private queuedNotice(line: string): void {
+    let d: unknown
+    try {
+      d = JSON.parse(line)
+    } catch {
+      return
+    }
+    if (!isObj(d) || typeof d.content !== 'string') return
+    const n = noteFacts(d.content)
+    if (n && isEnd(n.status)) for (const id of n.ids) markDone(this.done, id, parseTs(d.timestamp))
   }
 
   /** The conversation's rows oldest first: the parent chain from the newest row. */

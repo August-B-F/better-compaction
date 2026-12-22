@@ -14,6 +14,8 @@ export class TranscriptBuilder {
   messages: SessionMessage[] = []
   private last: string | null = null
   private n = 0
+  /** Row time: each row is a minute after the one before. */
+  clock = Date.parse('2026-01-01T09:00:00Z')
 
   private id(): string {
     this.n++
@@ -22,7 +24,8 @@ export class TranscriptBuilder {
 
   private push(row: Row, msg?: SessionMessage): string {
     const uuid = this.id()
-    this.rows.push({ ...row, uuid, parentUuid: this.last, sessionId: 's', timestamp: '2026-01-01T00:00:00Z' })
+    this.clock += 60_000
+    this.rows.push({ ...row, uuid, parentUuid: this.last, sessionId: 's', timestamp: new Date(this.clock).toISOString() })
     this.last = uuid
     if (msg) this.messages.push({ ...msg, handle: uuid })
     return uuid
@@ -115,6 +118,8 @@ export type WorldOptions = {
   /** Answers a model call; default: '=== BLOCK n ===' sections naming the tier and block. */
   model?: (system: string, prompt: string) => string | undefined
   scratchpad?: string
+  /** CLAUDE_PLUGIN_ROOT, when a test needs the plugin's own folder. */
+  pluginRoot?: string
 }
 
 export function defaultModel(system: string, prompt: string): string {
@@ -137,7 +142,7 @@ export function world(on: On, o: WorldOptions = {}): World {
   on('session.info', () => ({
     value: { transcriptPath: TPATH, platform: 'linux', state: { status: 'idle' }, ...(o.scratchpad ? { scratchpadDir: o.scratchpad } : {}) } as SessionInfo,
   }))
-  on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_DATA: DATA } }))
+  on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_DATA: DATA, ...(o.pluginRoot ? { CLAUDE_PLUGIN_ROOT: o.pluginRoot } : {}) } }))
   on('fs.stat', (_, e) => {
     const t = files.get(norm(e.path))
     if (t === undefined) return { deny: `stat ${e.path} failed: ENOENT` }

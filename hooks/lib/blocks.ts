@@ -23,7 +23,15 @@ export type Block = {
   hash?: string
   /** False for the newest block of the newest stretch, which can still grow. */
   isFinal: boolean
+  /** Time of the first and last event (ms), when the rows carry one. */
+  t0?: number
+  t1?: number
+  /** A user message here is longer than the summary prompt keeps word for word (LONG_USER). */
+  uvLong?: boolean
 }
+
+/** Above this many characters the light summary prompt condenses a user message, so the layout shows it whole in front. */
+export const LONG_USER = 600
 
 /** Length of ctxlib.render_raw over these events: the raw parts joined by newlines. */
 export function rawLength(events: readonly Ev[]): number {
@@ -86,13 +94,24 @@ export function blockHashOf(b: Block): string {
 }
 
 export function toBlock(events: Ev[], stretch: number, isFinal: boolean): Block {
+  let t0: number | undefined
+  let t1: number | undefined
+  for (const e of events) {
+    if (e.ts === undefined) continue
+    if (t0 === undefined || e.ts < t0) t0 = e.ts
+    if (t1 === undefined || e.ts > t1) t1 = e.ts
+  }
+  const users = events.filter(e => e.kind === 'user')
+  const uvLong = users.some(e => (e.uv ?? '').length > LONG_USER + 20)
   return {
     events,
     stretch,
     rawLen: rawLength(events),
     s4: events.map(e => e.s4).join('\n'),
-    uv: events.filter(e => e.kind === 'user').map(e => e.uv ?? '').join('\n'),
+    uv: users.map(e => e.uv ?? '').join('\n'),
     isFinal,
+    ...(t0 !== undefined ? { t0, t1 } : {}),
+    ...(uvLong ? { uvLong } : {}),
   }
 }
 

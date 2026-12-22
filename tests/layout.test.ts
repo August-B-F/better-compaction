@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'claude-code/testing'
+import { fmtRange, fmtTime } from '../hooks/lib/text'
 import { assignByAge, fitLayout, HDR_TIERS, layoutLength, renderLayout, S4_SHARE, type LayoutBlock } from '../hooks/lib/layout'
 
 const CPT = 2.4
@@ -104,5 +105,19 @@ describe('budget fitting', () => {
     expect(text).toContain('--- Block 2 (short summary) ---\nUSER (verbatim): ask 1\nheavy 1')
     expect(text).toContain('--- Block 3 (summary) ---\nlight 2')
     expect(text).toContain('--- Block 4 (cleaned log: user and assistant text verbatim, tool output as stubs) ---\nblock 3')
+  })
+
+  test('dates: a time range on each stretch header, a time on each block; a long user message in front of the summary too', () => {
+    const t = (i: number): number => Date.parse('2026-03-01T08:00:00Z') + i * 3600_000
+    const bl = blocks(6, 2400, i => (i < 3 ? 0 : 1)).map((b, i) => ({ ...b, t0: t(i), t1: t(i) + 600_000, uvLong: i === 2 }))
+    const assign = ['line', 'heavy', 'light', 'light', 'S4', 'S4'] as const
+    const text = renderLayout(bl, [...assign], 1, HDR_TIERS)
+    expect(text).toContain(`##### Stretch 1 of the session (${fmtRange(t(0), t(2) + 600_000)}, compacted 1 time(s) before the newest stretch) #####`)
+    expect(text).toContain(`##### Stretch 2 of the session (${fmtRange(t(3), t(5) + 600_000)}, the newest stretch) #####`)
+    expect(text).toContain(`--- Block 1, ${fmtTime(t(0))} (one-line summary) ---\nUSER (verbatim): ask 0\nline 0`)
+    expect(text).toContain(`--- Block 3, ${fmtTime(t(2))} (summary) ---\nUSER (verbatim): ask 2\nlight 2`)
+    expect(text).toContain(`--- Block 4, ${fmtTime(t(3))} (summary) ---\nlight 3`)
+    expect(layoutLength(bl, [...assign], 1, HDR_TIERS)).toBe(text.length)
+    expect(fmtRange(t(0), t(0) + 86400_000 * 2).split(' to ').length).toBe(2)
   })
 })
